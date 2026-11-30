@@ -2,7 +2,7 @@ import EQAppCore
 import SwiftUI
 
 struct PopoverView: View {
-    static let size = CGSize(width: 520, height: 380)
+    static let size = CGSize(width: 520, height: 480)
 
     @ObservedObject var controller: AudioController
     @State private var overlay: PopoverOverlay?
