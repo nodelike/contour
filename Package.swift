@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "eqrs",
+    name: "Contour",
     platforms: [
         .macOS(.v15)
     ],
     products: [
-        .executable(name: "eqrs", targets: ["EQApp"]),
-        .executable(name: "eqrs-cli", targets: ["eqrs-cli"]),
+        .executable(name: "Contour", targets: ["EQApp"]),
+        .executable(name: "contour-cli", targets: ["ContourCLI"]),
         .library(name: "EQAppCore", targets: ["EQAppCore"]),
     ],
     targets: [
@@ -20,12 +20,10 @@ let package = Package(
                 .unsafeFlags(["-Werror=function-effects", "-O3"])
             ],
             linkerSettings: [
+                .linkedFramework("AppKit"),
                 .linkedFramework("CoreAudio"),
-                .linkedFramework("AudioToolbox"),
-                .linkedFramework("Accelerate"),
-                .linkedFramework("Foundation"),
                 .linkedFramework("CoreFoundation"),
-                .linkedFramework("IOKit"),
+                .linkedFramework("Foundation"),
             ]
         ),
         .target(
@@ -38,7 +36,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "EQApp",
-            dependencies: ["EQCoreC", "EQAppCore"],
+            dependencies: ["EQAppCore"],
             path: "Sources/EQApp",
             swiftSettings: [
                 .swiftLanguageMode(.v5)
@@ -46,13 +44,12 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
-                .linkedFramework("CoreAudio"),
             ]
         ),
         .executableTarget(
-            name: "eqrs-cli",
-            dependencies: ["EQCoreC"],
-            path: "Sources/eqrs-cli",
+            name: "ContourCLI",
+            dependencies: ["EQCoreC", "EQAppCore"],
+            path: "Sources/ContourCLI",
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]

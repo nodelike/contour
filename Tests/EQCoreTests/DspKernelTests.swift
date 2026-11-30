@@ -40,6 +40,13 @@ private func bare(_ bandGains: [Float], preamp: Float = 0) -> EqParams {
     return p
 }
 
+/// High-boost stress curve with overlapping low-frequency bands (+14.9 dB cascade peak around 63 Hz).
+private func heavyBassCurve() -> EqParams {
+    var p = eq_params_default_flat()
+    setGains(&p, [12.7, 13.4, 11.1, 1.8, 3.4, 5.6, 5.6, 4.3, 1.7, 9.4])
+    return p
+}
+
 private func curve(_ params: EqParams, _ sampleRate: Double, _ freqs: [Float]) -> [Float] {
     var p = params
     var out = [Float](repeating: .nan, count: freqs.count)
@@ -233,7 +240,7 @@ final class DspKernelTests: XCTestCase {
     }
 
     func testProcessedResponseMatchesMagnitudeCurve() {
-        var params = eq_params_default_s15_ap6()
+        var params = heavyBassCurve()
         params.headroom_mode = EQ_HEADROOM_MANUAL
         params.safety_ceiling_enabled = false
         for sampleRate in [44100.0, 96000] {
@@ -246,9 +253,9 @@ final class DspKernelTests: XCTestCase {
 
     func testEveryRateAndBandwidthIsExactAtCenterAndStable() {
         for sampleRate in sampleRates {
-            for bandwidth: Float in [0.1, 0.5, 1, 4] {
+            for bandwidth: Float in [EQ_MIN_BANDWIDTH_OCT, EQ_DEFAULT_BANDWIDTH_OCT, 1, EQ_MAX_BANDWIDTH_OCT] {
                 for band in 0..<bandCount {
-                    for gain: Float in [-24, -0.5, 24] {
+                    for gain: Float in [EQ_MIN_GAIN_DB, -0.5, EQ_MAX_GAIN_DB] {
                         var params = bare(singleBand(band, gain))
                         params.bandwidth_oct = bandwidth
                         let at = curve(params, sampleRate, [bandFrequencies[band], 0])
@@ -268,8 +275,8 @@ final class DspKernelTests: XCTestCase {
 
     func testImpulseResponseDecaysAtExtremeSettings() {
         for sampleRate in sampleRates {
-            for bandwidth: Float in [0.1, 4] {
-                for gain: Float in [-24, 24] {
+            for bandwidth: Float in [EQ_MIN_BANDWIDTH_OCT, EQ_MAX_BANDWIDTH_OCT] {
+                for gain: Float in [EQ_MIN_GAIN_DB, EQ_MAX_GAIN_DB] {
                     var params = bare(uniform(gain))
                     params.bandwidth_oct = bandwidth
                     var impulse = [Float](repeating: 0, count: Int(sampleRate * 4))
@@ -297,14 +304,14 @@ final class DspKernelTests: XCTestCase {
             params.bandwidth_oct = bandwidth
             return curve(params, 48000, freqs)
         }
-        XCTAssertEqual(response(0.001), response(0.1))
-        XCTAssertEqual(response(100), response(4))
+        XCTAssertEqual(response(0.001), response(EQ_MIN_BANDWIDTH_OCT))
+        XCTAssertEqual(response(100), response(EQ_MAX_BANDWIDTH_OCT))
         XCTAssertEqual(response(0), response(EQ_DEFAULT_BANDWIDTH_OCT))
         XCTAssertEqual(response(.nan), response(EQ_DEFAULT_BANDWIDTH_OCT))
     }
 
     func testMagnitudeCurveIsPureEqAndFlatWhenBypassed() {
-        var params = eq_params_default_s15_ap6()
+        var params = heavyBassCurve()
         XCTAssertGreaterThan(curve(params, 48000, [64])[0], 14.5, "preamp must not be folded into the curve")
         params.bypass = true
         XCTAssertEqual(curve(params, 48000, bandFrequencies), uniform(0))
@@ -315,8 +322,8 @@ final class DspKernelTests: XCTestCase {
     func testCascadePeakIsNeverExceededByDenseScan() {
         var random = noise(count: 4000, seed: 3).makeIterator()
         for trial in 0..<60 {
-            var params = bare((0..<bandCount).map { _ in random.next()! * 24 })
-            params.bandwidth_oct = [0.1, 0.5, 1.5, 4][trial % 4]
+            var params = bare((0..<bandCount).map { _ in random.next()! * EQ_MAX_GAIN_DB })
+            params.bandwidth_oct = [EQ_MIN_BANDWIDTH_OCT, EQ_DEFAULT_BANDWIDTH_OCT, 1.5, EQ_MAX_BANDWIDTH_OCT][trial % 4]
             let sampleRate = sampleRates[trial % sampleRates.count]
             let reported = cascadePeak(params, sampleRate)
             let dense = curve(params, sampleRate, logSpace(10, min(20000, 0.48 * sampleRate), 40000)).max()!
@@ -325,14 +332,14 @@ final class DspKernelTests: XCTestCase {
         }
     }
 
-    func testS15PresetPeakAndAutomaticPreamp() {
-        var params = eq_params_default_s15_ap6()
+    func testHeavyBassCurvePeakAndAutomaticPreamp() {
+        var params = heavyBassCurve()
         for sampleRate in sampleRates {
             let measured = cascadePeak(params, sampleRate)
             let dense = logSpace(40, 100, 20001)
             let values = curve(params, sampleRate, dense)
             let argmax = dense[values.indices.max { values[$0] < values[$1] }!]
-            print(String(format: "S15/AP6 cascade peak @ %.1f kHz: %+.4f dB at %.2f Hz", sampleRate / 1000, measured, argmax))
+            print(String(format: "Heavy-bass cascade peak @ %.1f kHz: %+.4f dB at %.2f Hz", sampleRate / 1000, measured, argmax))
             XCTAssertGreaterThan(measured, 14.5)
             XCTAssertLessThan(measured, 15.5)
             XCTAssertEqual(argmax, 63, accuracy: 4)
@@ -356,7 +363,7 @@ final class DspKernelTests: XCTestCase {
     }
 
     func testCleanModeKeepsFullScaleSineBelowZeroDbfs() {
-        var params = eq_params_default_s15_ap6()
+        var params = heavyBassCurve()
         for ceiling in [false, true] {
             params.safety_ceiling_enabled = ceiling
             for sampleRate in [44100.0, 48000] {
@@ -369,7 +376,7 @@ final class DspKernelTests: XCTestCase {
                         let expected = -0.2 + Double(curve(params, sampleRate, [64])[0] + dsp.preampDb)
                         let steady = decibels(Double(peak(out.suffix(out.count / 4))))
                         if !ceiling {
-                            print(String(format: "S15 clean, -0.2 dBFS 64 Hz @ %.1f kHz: peak %.4f dBFS (whole run), steady %.4f dBFS",
+                            print(String(format: "Heavy-bass clean, -0.2 dBFS 64 Hz @ %.1f kHz: peak %.4f dBFS (whole run), steady %.4f dBFS",
                                          sampleRate / 1000, decibels(Double(peak(out))), steady))
                             XCTAssertEqual(steady, expected, accuracy: 0.01)
                         }
@@ -381,7 +388,7 @@ final class DspKernelTests: XCTestCase {
 
     func testPunchStaysUnderItsCeiling() {
         var params = eq_params_default_flat()
-        setGains(&params, uniform(24))
+        setGains(&params, uniform(EQ_MAX_GAIN_DB))
         params.headroom_mode = EQ_HEADROOM_PUNCH
         params.safety_ceiling_enabled = false
         for freq in [32.0, 64, 440, 1000, 5000, 16000] {
@@ -392,7 +399,7 @@ final class DspKernelTests: XCTestCase {
     }
 
     func testPunchIsLinearBelowItsKnee() {
-        var params = eq_params_default_s15_ap6()
+        var params = heavyBassCurve()
         params.headroom_mode = EQ_HEADROOM_PUNCH
         let preamp = Double(Dsp(48000, params).preampDb)
         let expected = Double(curve(params, 48000, [1000])[0]) + preamp
@@ -400,7 +407,7 @@ final class DspKernelTests: XCTestCase {
     }
 
     func testSafetyCeilingLimitsExtremeManualBoost() {
-        var params = bare(uniform(24), preamp: 12)
+        var params = bare(uniform(EQ_MAX_GAIN_DB), preamp: EQ_MAX_MANUAL_PREAMP_DB)
         params.safety_ceiling_enabled = true
         for input in [sine(64, 48000, amplitude: 1, count: 24000), noise(count: 48000, seed: 5), uniform(1e30)] {
             let dsp = Dsp(48000, params)
@@ -430,8 +437,8 @@ final class DspKernelTests: XCTestCase {
     }
 
     func testManualPreampIsClamped() {
-        XCTAssertEqual(Dsp(48000, bare(uniform(0), preamp: 100)).preampDb, 12)
-        XCTAssertEqual(Dsp(48000, bare(uniform(0), preamp: -100)).preampDb, -30)
+        XCTAssertEqual(Dsp(48000, bare(uniform(0), preamp: 100)).preampDb, EQ_MAX_MANUAL_PREAMP_DB)
+        XCTAssertEqual(Dsp(48000, bare(uniform(0), preamp: -100)).preampDb, EQ_MIN_MANUAL_PREAMP_DB)
         XCTAssertEqual(Dsp(48000, bare(uniform(0), preamp: -7)).preampDb, -7)
         XCTAssertEqual(Dsp(48000, bare(uniform(0), preamp: .nan)).preampDb, 0)
         XCTAssertEqual(measuredGainDb(bare(uniform(0), preamp: -7), 1000, 48000), -7, accuracy: 0.001)
@@ -533,14 +540,14 @@ final class DspKernelTests: XCTestCase {
     func testProfileSwitchKeepsCleanHeadroomDuringTransition() {
         var flat = eq_params_default_flat()
         flat.safety_ceiling_enabled = false
-        var s15 = eq_params_default_s15_ap6()
-        s15.safety_ceiling_enabled = false
+        var heavy = heavyBassCurve()
+        heavy.safety_ceiling_enabled = false
         for freq in [32.0, 64, 125, 1000, 16000] {
             let dsp = Dsp(48000, flat)
             let input = sine(freq, 48000, amplitude: 0.98, count: 48000)
             var out: [Float] = []
             for start in stride(from: 0, to: input.count, by: 4800) {
-                dsp.set((start / 4800) % 2 == 0 ? flat : s15)
+                dsp.set((start / 4800) % 2 == 0 ? flat : heavy)
                 out += dsp.run(Array(input[start..<start + 4800]))
             }
             XCTAssertLessThanOrEqual(peak(out), 1, "\(freq)")
@@ -550,7 +557,7 @@ final class DspKernelTests: XCTestCase {
 
     func testBypassCrossfadesWithoutSteps() {
         let sampleRate = 48000.0
-        var params = eq_params_default_s15_ap6()
+        var params = heavyBassCurve()
         let input = sine(250, sampleRate, amplitude: 0.8, count: 48000)
         let reference = Dsp(sampleRate, params).run(input)
 
@@ -581,7 +588,7 @@ final class DspKernelTests: XCTestCase {
 
     func testBypassIsBitExactAboveSafetyKneeAndCrossfadesCleanly() {
         let sampleRate = 48000.0
-        var params = eq_params_default_s15_ap6()
+        var params = heavyBassCurve()
         params.safety_ceiling_enabled = true
         params.bypass = true
 
@@ -628,7 +635,7 @@ final class DspKernelTests: XCTestCase {
     }
 
     func testResetAdoptsNewRateFromSilentState() {
-        let params = eq_params_default_s15_ap6()
+        let params = heavyBassCurve()
         let input = noise(count: 9600, seed: 6).map { $0 * 0.5 }
         let reused = Dsp(44100, params)
         _ = reused.run(input)
@@ -640,7 +647,7 @@ final class DspKernelTests: XCTestCase {
     // MARK: - Robustness
 
     func testNonFiniteInputDoesNotPoisonLaterFrames() {
-        let params = eq_params_default_s15_ap6()
+        let params = heavyBassCurve()
         var dirty = sine(64, 48000, amplitude: 0.5, count: 9600)
         var zeroed = dirty
         for (i, bad) in [(1000, Float.nan), (1001, .infinity), (3000, -.infinity), (5000, .nan)] {
@@ -659,7 +666,7 @@ final class DspKernelTests: XCTestCase {
     }
 
     func testChannelsLayoutsAndBlockSizesAgree() {
-        let params = eq_params_default_s15_ap6()
+        let params = heavyBassCurve()
         let left = noise(count: 4000, seed: 7)
         let right = noise(count: 4000, seed: 8)
         let planar = Dsp(48000, params).runStereo(left, right, block: 4000)
@@ -701,7 +708,7 @@ final class DspKernelTests: XCTestCase {
         let finished = DispatchGroup()
         DispatchQueue.global().async(group: finished) {
             for i in 0..<3000 {
-                var params = eq_params_default_s15_ap6()
+                var params = heavyBassCurve()
                 setGains(&params, uniform(Float(i % 49) - 24))
                 params.bypass = i % 17 == 0
                 dsp.set(params)
@@ -773,7 +780,7 @@ final class DspKernelTests: XCTestCase {
             XCTFail("eq_engine_create returned nil")
             return
         }
-        var params = eq_params_default_s15_ap6()
+        var params = heavyBassCurve()
         eq_engine_set_params(engine, &params)
         eq_engine_set_buffer_frames(engine, 128)
 

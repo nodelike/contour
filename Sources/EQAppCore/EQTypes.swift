@@ -5,14 +5,14 @@ import Foundation
 // MARK: - C interop helpers
 
 /// Reads a NUL-terminated UTF-8 string out of a fixed-size C `char` array imported as a tuple.
-func string<Tuple>(fromCCharArray tuple: Tuple) -> String {
+public func string<Tuple>(fromCCharArray tuple: Tuple) -> String {
     withUnsafeBytes(of: tuple) { bytes in
         String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
     }
 }
 
 /// Copies a fixed-size C `float` array imported as a tuple.
-func floats<Tuple>(fromCArray tuple: Tuple) -> [Float] {
+public func floats<Tuple>(fromCArray tuple: Tuple) -> [Float] {
     withUnsafeBytes(of: tuple) { bytes in
         Array(bytes.bindMemory(to: Float.self))
     }
@@ -20,12 +20,7 @@ func floats<Tuple>(fromCArray tuple: Tuple) -> [Float] {
 
 // MARK: - Band geometry & bounds
 
-/// Compatibility shim keeping `SmokeTests` passing until Pass 2 removes it.
-public enum EQAppCoreInfo {
-    public static let bandCount = Int(EQ_NUM_BANDS)
-}
-
-/// Band frequencies and parameter bounds sourced from `eq_core.h`.
+/// Band frequencies and parameter bounds sourced exclusively from `eq_core.h`.
 public enum EQBands {
     public static let count = Int(EQ_NUM_BANDS)
     public static let frequenciesHz: [Float] = floats(fromCArray: EQ_BAND_FREQUENCIES)
@@ -35,9 +30,8 @@ public enum EQBands {
     }
 
     public static let gainRange: ClosedRange<Float> = EQ_MIN_GAIN_DB...EQ_MAX_GAIN_DB
-    public static let bandwidthRange: ClosedRange<Float> = 0.1...4
-    /// Matches the DSP kernel's clamp (`DspKernel.cpp`).
-    public static let manualPreampRange: ClosedRange<Float> = -30...12
+    public static let bandwidthRange: ClosedRange<Float> = EQ_MIN_BANDWIDTH_OCT...EQ_MAX_BANDWIDTH_OCT
+    public static let manualPreampRange: ClosedRange<Float> = EQ_MIN_MANUAL_PREAMP_DB...EQ_MAX_MANUAL_PREAMP_DB
     public static let defaultBandwidthOct: Float = EQ_DEFAULT_BANDWIDTH_OCT
 
     /// Clamps `value` into `range`, mapping NaN and infinities to `fallback`.
@@ -76,7 +70,19 @@ public enum HeadroomMode: String, Codable, CaseIterable, Identifiable, Sendable 
         }
     }
 
-    init(_ cValue: EqHeadroomMode) {
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard let mode = Self(rawValue: raw) else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "Unknown headroomMode '\(raw)'")
+            )
+        }
+        self = mode
+    }
+
+    public init(_ cValue: EqHeadroomMode) {
         switch cValue {
         case EQ_HEADROOM_PUNCH: self = .punch
         case EQ_HEADROOM_MANUAL: self = .manual
@@ -84,7 +90,7 @@ public enum HeadroomMode: String, Codable, CaseIterable, Identifiable, Sendable 
         }
     }
 
-    var cValue: EqHeadroomMode {
+    public var cValue: EqHeadroomMode {
         switch self {
         case .clean: EQ_HEADROOM_CLEAN
         case .punch: EQ_HEADROOM_PUNCH
@@ -132,13 +138,13 @@ public enum EngineStatus: Equatable, Sendable {
         }
     }
 
-    /// Whether the engine stopped due to an error or missing permission and needs another start.
+    /// Whether the engine stopped due to an error or missing permission and may need a manual retry.
     var hasFailed: Bool {
         self == .noPermission || self == .error
     }
 }
 
-/// Engine buffer sizes offered in Settings.
+/// Engine buffer sizes offered in Settings and the CLI.
 public enum BufferFrames: Int, CaseIterable, Identifiable, Sendable {
     case frames64 = 64
     case frames128 = 128
@@ -191,8 +197,6 @@ public struct OutputDevice: Equatable, Sendable {
         }
     }
 
-    private static let knownVirtualNames = ["eqMac", "BlackHole", "Soundflower", "Loopback"]
-
     public var uid: String
     public var name: String
     public var connection: Connection
@@ -215,9 +219,9 @@ public struct OutputDevice: Equatable, Sendable {
         self.isVirtual = isVirtual
     }
 
-    /// True for loopback-style devices that insert an extra audio engine into the path.
+    /// True for loopback-style or virtual devices that add an extra engine to the audio path.
     public var isVirtualRoute: Bool {
-        isVirtual || Self.knownVirtualNames.contains(where: name.localizedCaseInsensitiveContains)
+        isVirtual || connection == .virtual
     }
 }
 
@@ -249,7 +253,7 @@ public struct EQBand: Identifiable, Equatable, Sendable {
 
 /// A named 10-band EQ profile that can be bound to any number of output devices.
 public struct EQProfile: Codable, Identifiable, Equatable, Sendable {
-    public var id: UUID
+    public var id: String
     public var name: String
     /// Always `EQBands.count` values, each within `EQBands.gainRange`.
     public var gainsDb: [Float] {
@@ -272,7 +276,7 @@ public struct EQProfile: Codable, Identifiable, Equatable, Sendable {
     public var isBuiltIn: Bool
 
     public init(
-        id: UUID = UUID(),
+        id: String? = nil,
         name: String,
         gainsDb: [Float] = [],
         bandwidthOct: Float = EQBands.defaultBandwidthOct,
@@ -281,7 +285,8 @@ public struct EQProfile: Codable, Identifiable, Equatable, Sendable {
         safetyCeilingEnabled: Bool = true,
         isBuiltIn: Bool = false
     ) {
-        self.id = id
+        let trimmedID = id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.id = trimmedID.isEmpty ? Self.slug(from: name) : trimmedID
         self.name = name
         self.gainsDb = EQBands.sanitizeGains(gainsDb)
         self.bandwidthOct = EQBands.sanitize(
@@ -295,12 +300,35 @@ public struct EQProfile: Codable, Identifiable, Equatable, Sendable {
         self.isBuiltIn = isBuiltIn
     }
 
-    /// Tolerates missing optional keys and clamps every field when decoding hand-edited JSON.
+    private enum CodingKeys: String, CodingKey {
+        case id, name, gainsDb, bandwidthOct, headroomMode, manualPreampDb, safetyCeilingEnabled, isBuiltIn
+    }
+
+    /// Forgiving decoder for hand-edited and agent-authored JSON: `id` (derived from `name`),
+    /// `gainsDb`, `bandwidthOct`, `headroomMode`, `manualPreampDb`, and `safetyCeilingEnabled`
+    /// are all optional, and every numeric field is clamped to canonical bounds.
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedID = try values.decodeIfPresent(String.self, forKey: .id)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let decodedName = try values.decodeIfPresent(String.self, forKey: .name)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let resolvedName: String
+        if let decodedName, !decodedName.isEmpty {
+            resolvedName = decodedName
+        } else if let decodedID, !decodedID.isEmpty {
+            resolvedName = decodedID
+        } else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.name,
+                .init(codingPath: decoder.codingPath, debugDescription: "Profile requires a 'name' or 'id'")
+            )
+        }
+
         self.init(
-            id: try values.decode(UUID.self, forKey: .id),
-            name: try values.decode(String.self, forKey: .name),
+            id: (decodedID?.isEmpty == false) ? decodedID : nil,
+            name: resolvedName,
             gainsDb: try values.decodeIfPresent([Float].self, forKey: .gainsDb) ?? [],
             bandwidthOct: try values.decodeIfPresent(Float.self, forKey: .bandwidthOct)
                 ?? EQBands.defaultBandwidthOct,
@@ -309,6 +337,33 @@ public struct EQProfile: Codable, Identifiable, Equatable, Sendable {
             safetyCeilingEnabled: try values.decodeIfPresent(Bool.self, forKey: .safetyCeilingEnabled) ?? true,
             isBuiltIn: try values.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
         )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(gainsDb, forKey: .gainsDb)
+        try container.encode(bandwidthOct, forKey: .bandwidthOct)
+        try container.encode(headroomMode, forKey: .headroomMode)
+        try container.encode(manualPreampDb, forKey: .manualPreampDb)
+        try container.encode(safetyCeilingEnabled, forKey: .safetyCeilingEnabled)
+    }
+
+    /// Derives a clean URL/JSON-friendly slug from a human profile name, falling back to a UUID.
+    public static func slug(from name: String) -> String {
+        var parts: [String] = []
+        var current = ""
+        for scalar in name.lowercased().unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                current.unicodeScalars.append(scalar)
+            } else if !current.isEmpty {
+                parts.append(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty { parts.append(current) }
+        return parts.isEmpty ? UUID().uuidString.lowercased() : parts.joined(separator: "-")
     }
 
     public var bands: [EQBand] {
@@ -343,22 +398,10 @@ public struct EQProfile: Codable, Identifiable, Equatable, Sendable {
 // MARK: - Universal built-in presets
 
 extension EQProfile {
-    public static let flatID = UUID(uuid: (
-        0xE9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00,
-        0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03
-    ))
-    public static let bassBoostID = UUID(uuid: (
-        0xE9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00,
-        0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10
-    ))
-    public static let warmID = UUID(uuid: (
-        0xE9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00,
-        0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11
-    ))
-    public static let vocalClarityID = UUID(uuid: (
-        0xE9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00,
-        0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12
-    ))
+    public static let flatID = "flat"
+    public static let bassBoostID = "bass-boost"
+    public static let warmID = "warm"
+    public static let vocalClarityID = "vocal-clarity"
 
     /// Neutral 0 dB reference preset — default for every unseen output device.
     public static let flat = EQProfile(

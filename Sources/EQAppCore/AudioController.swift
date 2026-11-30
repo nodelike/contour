@@ -1,6 +1,7 @@
 import Combine
 import EQCoreC
 import Foundation
+import os
 
 // MARK: - Telemetry model (isolated 20 Hz updates)
 
@@ -54,33 +55,76 @@ public final class TelemetryModel: ObservableObject {
     }
 }
 
-// MARK: - C callback bridge
+// MARK: - Synchronous device-switch resolver & C callback bridge
 
-/// Opaque `ctx` handed to the C engine. Held via one retained `Unmanaged` reference until
+private struct ResolverState: Sendable {
+    var snapshot: ProfileResolverSnapshot
+    var isBypassed: Bool
+
+    func params(for device: OutputDevice) -> EqParams {
+        snapshot.profileForDevice(uid: device.uid, name: device.name).toCParams(bypass: isBypassed)
+    }
+}
+
+/// Opaque `ctx` handed to the C engine. Retained via one `Unmanaged` reference until
 /// `eq_engine_destroy` completes, while holding only a weak reference to `AudioController`.
+///
+/// The leaf `OSAllocatedUnfairLock` resolves `EqParams` synchronously on the engine's control
+/// queue before `AudioDeviceStart` without ever waiting on `@MainActor`, preventing both
+/// wrong-EQ transients on device switches and deadlocks with `eq_engine_destroy`.
 private final class EngineCallbackContext: @unchecked Sendable {
     @MainActor weak var controller: AudioController?
+    private let resolver: OSAllocatedUnfairLock<ResolverState>
+
+    init(snapshot: ProfileResolverSnapshot, isBypassed: Bool) {
+        resolver = OSAllocatedUnfairLock(initialState: ResolverState(snapshot: snapshot, isBypassed: isBypassed))
+    }
+
+    func update(snapshot: ProfileResolverSnapshot, isBypassed: Bool) {
+        resolver.withLock { state in
+            state.snapshot = snapshot
+            state.isBypassed = isBypassed
+        }
+    }
+
+    func resolveParams(for device: OutputDevice) -> EqParams {
+        resolver.withLock { $0.params(for: device) }
+    }
 }
 
 // File-scope `@convention(c)` trampolines carry no actor isolation because the C engine
-// invokes them on its serial notification queue.
+// invokes them from its serial control/notification queues.
 
-private let engineDeviceDidChange: @convention(c) (UnsafePointer<EqDeviceInfo>?, UnsafeMutableRawPointer?) -> Void = {
-    devicePointer, opaque in
-    guard let opaque else { return }
+private let engineDeviceDidChange: @convention(c) (
+    UnsafePointer<EqDeviceInfo>?,
+    UnsafeMutablePointer<EqParams>?,
+    UnsafeMutableRawPointer?
+) -> Bool = { devicePointer, outParams, opaque in
+    guard let opaque, let devicePointer else { return false }
     let context = Unmanaged<EngineCallbackContext>.fromOpaque(opaque).takeUnretainedValue()
-    // Copy the C struct immediately before hopping to the main actor.
-    let device = devicePointer.map { OutputDevice($0.pointee) }
+    let device = OutputDevice(devicePointer.pointee)
+    let resolved = context.resolveParams(for: device)
+    let applied: Bool
+    if let outParams {
+        outParams.pointee = resolved
+        applied = true
+    } else {
+        applied = false
+    }
 
     DispatchQueue.main.async {
         MainActor.assumeIsolated {
             context.controller?.engineDidChangeDevice(device)
         }
     }
+    return applied
 }
 
-private let engineStatusDidChange: @convention(c) (EqEngineStatus, UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Void = {
-    status, messagePointer, opaque in
+private let engineStatusDidChange: @convention(c) (
+    EqEngineStatus,
+    UnsafePointer<CChar>?,
+    UnsafeMutableRawPointer?
+) -> Void = { status, messagePointer, opaque in
     guard let opaque else { return }
     let context = Unmanaged<EngineCallbackContext>.fromOpaque(opaque).takeUnretainedValue()
     let message = messagePointer.map { String(cString: $0) } ?? ""
@@ -139,23 +183,32 @@ public final class AudioController: ObservableObject {
     }
 
     private let defaults: UserDefaults
+    private let callbackState: EngineCallbackContext
     private var engine: OpaquePointer?
     private var callbackContext: Unmanaged<EngineCallbackContext>?
     private var pollTimer: Timer?
     private var curveSampleRate: Double = 48_000
     private var storeObservation: AnyCancellable?
+    private var reloadObservation: AnyCancellable?
 
     public init(profileStore: ProfileStore? = nil, defaults: UserDefaults = .standard) {
         let store = profileStore ?? ProfileStore()
         self.profileStore = store
         self.defaults = defaults
 
-        bufferFrames = BufferFrames(rawValue: defaults.integer(forKey: DefaultsKey.bufferFrames)) ?? .default
-        isBypassed = defaults.bool(forKey: DefaultsKey.bypass)
+        let initialBuffer = BufferFrames(rawValue: defaults.integer(forKey: DefaultsKey.bufferFrames)) ?? .default
+        let initialBypass = defaults.bool(forKey: DefaultsKey.bypass)
+        bufferFrames = initialBuffer
+        isBypassed = initialBypass
         activeProfile = store.flatProfile
+        callbackState = EngineCallbackContext(snapshot: store.resolverSnapshot(), isBypassed: initialBypass)
+        callbackState.controller = self
 
         storeObservation = store.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
+        }
+        reloadObservation = store.externalReloadPublisher.sink { [weak self] in
+            self?.handleExternalProfileReload()
         }
         refreshResponseCurve()
     }
@@ -192,9 +245,8 @@ public final class AudioController: ObservableObject {
         }
         engine = created
 
-        let context = EngineCallbackContext()
-        context.controller = self
-        let retained = Unmanaged.passRetained(context)
+        syncResolverSnapshot()
+        let retained = Unmanaged.passRetained(callbackState)
         callbackContext = retained
         eq_engine_set_device_change_callback(created, engineDeviceDidChange, retained.toOpaque())
         eq_engine_set_status_change_callback(created, engineStatusDidChange, retained.toOpaque())
@@ -226,11 +278,10 @@ public final class AudioController: ObservableObject {
     }
 
     public func restartEngine() {
-        guard let engine else {
+        guard engine != nil else {
             start()
             return
         }
-        eq_engine_stop(engine)
         applyActiveProfile()
         startEngine()
     }
@@ -300,22 +351,13 @@ public final class AudioController: ObservableObject {
             curveSampleRate = metrics.sample_rate
             refreshResponseCurve()
         }
-
-        // If the engine failed on the prior device, watch for a new output and retry automatically.
-        if status.hasFailed, refreshOutputDevice() {
-            restartEngine()
-        }
     }
 
-    // MARK: - Engine callbacks
+    // MARK: - Engine callbacks & external config hot-reload
 
-    fileprivate func engineDidChangeDevice(_ device: OutputDevice?) {
+    fileprivate func engineDidChangeDevice(_ device: OutputDevice) {
         guard engine != nil else { return }
-        if let device {
-            adopt(device)
-        } else {
-            refreshOutputDevice()
-        }
+        adopt(device)
         pollMetrics()
     }
 
@@ -331,9 +373,29 @@ public final class AudioController: ObservableObject {
         }
     }
 
+    private func handleExternalProfileReload() {
+        if let device = currentDevice {
+            activeProfile = profileStore.profileForDevice(uid: device.uid, name: device.name)
+        } else if let updated = profileStore.profile(id: activeProfile.id) {
+            activeProfile = updated
+        } else {
+            activeProfile = profileStore.flatProfile
+        }
+        applyActiveProfile()
+    }
+
+    /// Simulates the exact synchronous C callback path invoked by `TapEngine` before `AudioDeviceStart`.
+    nonisolated func invokeDeviceChangeCallback(for info: EqDeviceInfo) -> (applied: Bool, params: EqParams) {
+        var deviceInfo = info
+        var outParams = eq_params_default_flat()
+        let applied = Unmanaged.passUnretained(callbackState).withOpaque { opaque in
+            engineDeviceDidChange(&deviceInfo, &outParams, opaque)
+        }
+        return (applied, outParams)
+    }
+
     // MARK: - Output device
 
-    /// Reads the default output device and returns whether its UID changed.
     @discardableResult
     private func refreshOutputDevice() -> Bool {
         var info = EqDeviceInfo()
@@ -363,7 +425,7 @@ public final class AudioController: ObservableObject {
 
     // MARK: - Editing the active profile
 
-    public var activeProfileID: UUID {
+    public var activeProfileID: String {
         get { activeProfile.id }
         set { selectProfile(id: newValue) }
     }
@@ -413,7 +475,7 @@ public final class AudioController: ObservableObject {
     // MARK: - Profile management
 
     /// Selects a profile and binds it to the current output device.
-    public func selectProfile(id: UUID) {
+    public func selectProfile(id: String) {
         guard let profile = profileStore.profile(id: id) else { return }
         activate(profile)
     }
@@ -431,6 +493,7 @@ public final class AudioController: ObservableObject {
               let updated = profileStore.profile(id: activeProfile.id)
         else { return }
         activeProfile = updated
+        syncResolverSnapshot()
     }
 
     public func resetActiveProfile() {
@@ -457,7 +520,12 @@ public final class AudioController: ObservableObject {
 
     // MARK: - DSP parameters & curve
 
+    private func syncResolverSnapshot() {
+        callbackState.update(snapshot: profileStore.resolverSnapshot(), isBypassed: isBypassed)
+    }
+
     private func applyActiveProfile() {
+        syncResolverSnapshot()
         if let engine {
             var params = activeProfile.toCParams(bypass: isBypassed)
             eq_engine_set_params(engine, &params)
@@ -473,5 +541,11 @@ public final class AudioController: ObservableObject {
         if curve != responseCurve {
             responseCurve = curve
         }
+    }
+}
+
+private extension Unmanaged {
+    func withOpaque<R>(_ body: (UnsafeMutableRawPointer) -> R) -> R {
+        body(toOpaque())
     }
 }

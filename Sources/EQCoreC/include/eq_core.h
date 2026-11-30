@@ -13,6 +13,10 @@ extern "C" {
 #define EQ_MIN_GAIN_DB (-24.0f)
 #define EQ_MAX_GAIN_DB (24.0f)
 #define EQ_DEFAULT_BANDWIDTH_OCT (0.5f)
+#define EQ_MIN_BANDWIDTH_OCT (0.1f)
+#define EQ_MAX_BANDWIDTH_OCT (4.0f)
+#define EQ_MIN_MANUAL_PREAMP_DB (-30.0f)
+#define EQ_MAX_MANUAL_PREAMP_DB (12.0f)
 
 static const float EQ_BAND_FREQUENCIES[EQ_NUM_BANDS] = {
     32.0f, 64.0f, 125.0f, 250.0f, 500.0f,
@@ -72,12 +76,19 @@ typedef struct EqMetrics {
 typedef struct EqDsp EqDsp;
 typedef struct EqEngine EqEngine;
 
-typedef void (*EqDeviceChangeCallback)(const EqDeviceInfo* new_default_device, void* ctx);
+// Invoked synchronously on the engine's control queue whenever the active default output changes,
+// before DSP reset and AudioDeviceStart on the new output. Populate `out_params` and return true
+// to apply the device's EQ parameters atomically before the first buffer plays; return false to
+// keep current parameters. Must be non-blocking and must not call eq_engine_* lifecycle functions.
+typedef bool (*EqDeviceChangeCallback)(
+    const EqDeviceInfo* new_default_device,
+    EqParams* out_params,
+    void* ctx
+);
 typedef void (*EqStatusChangeCallback)(EqEngineStatus status, const char* message, void* ctx);
 
 // Preset parameter helpers
 EqParams eq_params_default_flat(void);
-EqParams eq_params_default_s15_ap6(void);
 
 // Real-time DSP kernel API (thread-safe parameter updates; lock-free/alloc-free process calls)
 EqDsp* eq_dsp_create(double sample_rate);

@@ -17,10 +17,6 @@ constexpr double kPi = std::numbers::pi;
 
 constexpr double kMinSampleRate = 1000.0;
 constexpr double kMaxSampleRate = 3072000.0;
-constexpr float kMinBandwidthOct = 0.1f;
-constexpr float kMaxBandwidthOct = 4.0f;
-constexpr float kMinManualPreampDb = -30.0f;
-constexpr float kMaxManualPreampDb = 12.0f;
 
 // Bands centered above this fraction of the sample rate are left flat.
 constexpr double kUsableBandwidthFraction = 0.48;
@@ -49,14 +45,14 @@ float clampedOrDefault(float value, float low, float high, float fallback) noexc
 
 float usableBandwidth(float bandwidth_oct) noexcept {
     if (!(bandwidth_oct > 0.0f)) return EQ_DEFAULT_BANDWIDTH_OCT;
-    return clampedOrDefault(bandwidth_oct, kMinBandwidthOct, kMaxBandwidthOct, EQ_DEFAULT_BANDWIDTH_OCT);
+    return clampedOrDefault(bandwidth_oct, EQ_MIN_BANDWIDTH_OCT, EQ_MAX_BANDWIDTH_OCT, EQ_DEFAULT_BANDWIDTH_OCT);
 }
 
 EqParams sanitized(const EqParams& params) noexcept {
     EqParams result = params;
     for (float& gain : result.gains_db) gain = clampedOrDefault(gain, EQ_MIN_GAIN_DB, EQ_MAX_GAIN_DB, 0.0f);
     result.bandwidth_oct = usableBandwidth(params.bandwidth_oct);
-    result.manual_preamp_db = clampedOrDefault(params.manual_preamp_db, kMinManualPreampDb, kMaxManualPreampDb, 0.0f);
+    result.manual_preamp_db = clampedOrDefault(params.manual_preamp_db, EQ_MIN_MANUAL_PREAMP_DB, EQ_MAX_MANUAL_PREAMP_DB, 0.0f);
     if (result.headroom_mode != EQ_HEADROOM_PUNCH && result.headroom_mode != EQ_HEADROOM_MANUAL) {
         result.headroom_mode = EQ_HEADROOM_CLEAN;
     }
@@ -553,16 +549,6 @@ EqParams eq_params_default_flat(void) {
     p.headroom_mode = EQ_HEADROOM_CLEAN;
     p.bypass = false;
     p.safety_ceiling_enabled = true;
-    return p;
-}
-
-EqParams eq_params_default_s15_ap6(void) {
-    EqParams p = eq_params_default_flat();
-    const float gains[EQ_NUM_BANDS] = {
-        12.7f, 13.4f, 11.1f, 1.8f, 3.4f,
-        5.6f, 5.6f, 4.3f, 1.7f, 9.4f
-    };
-    for (int i = 0; i < EQ_NUM_BANDS; ++i) p.gains_db[i] = gains[i];
     return p;
 }
 

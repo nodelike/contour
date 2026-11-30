@@ -163,7 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func switchProfile(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? UUID else { return }
+        guard let id = sender.representedObject as? String else { return }
         controller.selectProfile(id: id)
     }
 }

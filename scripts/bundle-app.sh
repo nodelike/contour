@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-readonly PRODUCT="eqrs"
+readonly PRODUCT="Contour"
 readonly APP_NAME="Contour"
 readonly BUNDLE_ID="com.nodelike.contour"
 readonly APP="build/${APP_NAME}.app"

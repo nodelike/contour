@@ -1,3 +1,5 @@
+import Combine
+import Darwin
 import Foundation
 
 /// On-disk layout of `profiles.json`.
@@ -6,46 +8,247 @@ private struct ProfileDocument: Codable {
 
     var version: Int
     var profiles: [EQProfile]
-    var deviceBindings: [String: UUID]
+    var deviceBindings: [String: String]
+    var deviceNameBindings: [String: String]
+
+    init(
+        version: Int = currentVersion,
+        profiles: [EQProfile] = [],
+        deviceBindings: [String: String] = [:],
+        deviceNameBindings: [String: String] = [:]
+    ) {
+        self.version = version
+        self.profiles = profiles
+        self.deviceBindings = deviceBindings
+        self.deviceNameBindings = deviceNameBindings
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decodeIfPresent(Int.self, forKey: .version) ?? Self.currentVersion
+        profiles = try container.decodeIfPresent([EQProfile].self, forKey: .profiles) ?? []
+        deviceBindings = try container.decodeIfPresent([String: String].self, forKey: .deviceBindings) ?? [:]
+        deviceNameBindings = try container.decodeIfPresent([String: String].self, forKey: .deviceNameBindings) ?? [:]
+    }
 }
 
-/// Owns every EQ profile and per-output-device binding, persisting them atomically as JSON.
+/// Thread-safe immutable snapshot used for both UI lookups and synchronous C device-switch resolution.
+public struct ProfileResolverSnapshot: Equatable, Sendable {
+    public let profilesByID: [String: EQProfile]
+    public let deviceBindings: [String: String]
+    public let deviceNameBindings: [String: String]
+    public let flatProfile: EQProfile
+
+    public init(
+        profiles: [EQProfile] = EQProfile.builtIns,
+        deviceBindings: [String: String] = [:],
+        deviceNameBindings: [String: String] = [:]
+    ) {
+        self.profilesByID = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
+        self.deviceBindings = deviceBindings
+        self.deviceNameBindings = deviceNameBindings
+        self.flatProfile = self.profilesByID[EQProfile.flatID] ?? .flat
+    }
+
+    /// Resolves the active profile for a device:
+    /// 1. Exact CoreAudio `DeviceUID` binding (`deviceBindings`)
+    /// 2. Case-insensitive exact device name match (`deviceNameBindings`)
+    /// 3. Longest case-insensitive substring match (`deviceNameBindings`)
+    /// 4. Neutral **Flat** preset
+    public func profileForDevice(uid: String, name: String = "") -> EQProfile {
+        if !uid.isEmpty,
+           let boundID = deviceBindings[uid],
+           let bound = profilesByID[boundID] {
+            return bound
+        }
+
+        let needle = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !needle.isEmpty {
+            if let exact = deviceNameBindings.first(where: {
+                $0.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == needle
+            }), let profile = profilesByID[exact.value] {
+                return profile
+            }
+
+            let bestMatch = deviceNameBindings
+                .compactMap { pattern, profileID -> (pattern: String, profile: EQProfile)? in
+                    let normalized = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !normalized.isEmpty,
+                          needle.contains(normalized),
+                          let profile = profilesByID[profileID]
+                    else { return nil }
+                    return (normalized, profile)
+                }
+                .sorted { lhs, rhs in
+                    if lhs.pattern.count != rhs.pattern.count { return lhs.pattern.count > rhs.pattern.count }
+                    return lhs.pattern < rhs.pattern
+                }
+                .first
+
+            if let bestMatch {
+                return bestMatch.profile
+            }
+        }
+
+        return flatProfile
+    }
+}
+
+/// Watches both a config directory (catching atomic write-renames & file creation) and the file
+/// itself (catching in-place edits), delivering notifications on a serial utility queue.
+private final class ConfigFileWatcher: @unchecked Sendable {
+    private let fileURL: URL
+    private let queue = DispatchQueue(label: "com.nodelike.contour.config-watcher", qos: .utility)
+    private let onEvent: @Sendable () -> Void
+
+    private var directorySource: (any DispatchSourceFileSystemObject)?
+    private var fileSource: (any DispatchSourceFileSystemObject)?
+
+    init(fileURL: URL, onEvent: @escaping @Sendable () -> Void) {
+        self.fileURL = fileURL
+        self.onEvent = onEvent
+        queue.sync {
+            self.startOnQueue()
+        }
+    }
+
+    deinit {
+        directorySource?.cancel()
+        fileSource?.cancel()
+    }
+
+    private func startOnQueue() {
+        let dirURL = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        let dirFD = open(dirURL.path(percentEncoded: false), O_EVTONLY)
+        guard dirFD >= 0 else { return }
+
+        let dirSource = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: dirFD,
+            eventMask: [.write, .rename, .delete, .link],
+            queue: queue
+        )
+        dirSource.setEventHandler { [weak self] in
+            self?.attachFileSource()
+            self?.onEvent()
+        }
+        dirSource.setCancelHandler {
+            close(dirFD)
+        }
+        dirSource.resume()
+        directorySource = dirSource
+
+        attachFileSource()
+    }
+
+    private func attachFileSource() {
+        fileSource?.cancel()
+        fileSource = nil
+
+        let fd = open(fileURL.path(percentEncoded: false), O_EVTONLY)
+        guard fd >= 0 else { return }
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .attrib, .rename, .delete],
+            queue: queue
+        )
+        source.setEventHandler { [weak self, weak source] in
+            let flags = source?.data ?? []
+            if flags.contains(.delete) || flags.contains(.rename) {
+                self?.attachFileSource()
+            }
+            self?.onEvent()
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+        source.resume()
+        fileSource = source
+    }
+}
+
+/// Owns every EQ profile and per-output-device binding, persisting them atomically as JSON at
+/// `~/.config/contour/profiles.json` (honoring `XDG_CONFIG_HOME`) with live hot-reload.
 ///
-/// Bindings are keyed by CoreAudio `DeviceUID`. Every unseen output device starts cleanly on
-/// **Flat**; structural edits (create, bind, rename, delete, reset) persist immediately, while
-/// continuous fader drags (`updateProfile(_:)`) are debounced. Call `flush()` before exit.
+/// Bindings resolve by exact CoreAudio `DeviceUID` (`deviceBindings`) first, then case-insensitive
+/// device name / substring (`deviceNameBindings`), defaulting unseen outputs to **Flat**.
+/// Structural edits persist immediately; continuous fader drags are debounced. Call `flush()` before exit.
 @MainActor
 public final class ProfileStore: ObservableObject {
     @Published public private(set) var profiles: [EQProfile]
-    @Published public private(set) var deviceBindings: [String: UUID]
+    @Published public private(set) var deviceBindings: [String: String]
+    @Published public private(set) var deviceNameBindings: [String: String]
     /// Latest load or save error, if any.
     @Published public private(set) var persistenceError: String?
+
+    /// Fires whenever valid external edits to `profiles.json` are hot-reloaded from disk.
+    public let externalReloadPublisher = PassthroughSubject<Void, Never>()
 
     public let fileURL: URL
 
     private let saveDelay: Duration
+    private let reloadDebounce: Duration
     private var pendingSave: Task<Void, Never>?
+    private var pendingReload: Task<Void, Never>?
     private var hasUnsavedChanges = false
-    /// Prevents overwriting an existing file that couldn't be read or backed up.
+    /// Prevents overwriting an existing file that couldn't be read or backed up on startup.
     private var isWritingBlocked = false
+    /// Tracks the last JSON bytes written or loaded so Contour's own saves never trigger reload loops.
+    private var lastSyncedData: Data?
+    private var watcher: ConfigFileWatcher?
 
     public nonisolated static var defaultFileURL: URL {
-        URL.applicationSupportDirectory
-            .appending(path: "Contour", directoryHint: .isDirectory)
+        defaultFileURL()
+    }
+
+    public nonisolated static func defaultFileURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        if let xdg = environment["XDG_CONFIG_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !xdg.isEmpty {
+            return URL(filePath: xdg, directoryHint: .isDirectory)
+                .appending(path: "contour", directoryHint: .isDirectory)
+                .appending(path: "profiles.json", directoryHint: .notDirectory)
+        }
+        return homeDirectory
+            .appending(path: ".config", directoryHint: .isDirectory)
+            .appending(path: "contour", directoryHint: .isDirectory)
             .appending(path: "profiles.json", directoryHint: .notDirectory)
     }
 
-    public init(fileURL: URL = ProfileStore.defaultFileURL, saveDelay: Duration = .milliseconds(400)) {
+    public init(
+        fileURL: URL = ProfileStore.defaultFileURL,
+        saveDelay: Duration = .milliseconds(400),
+        reloadDebounce: Duration = .milliseconds(100),
+        watchForChanges: Bool = true
+    ) {
         self.fileURL = fileURL
         self.saveDelay = saveDelay
+        self.reloadDebounce = reloadDebounce
         profiles = EQProfile.builtIns
         deviceBindings = [:]
-        load()
+        deviceNameBindings = [:]
+        loadInitial()
+
+        if watchForChanges {
+            startWatching()
+        }
     }
 
-    // MARK: - Lookup
+    // MARK: - Lookup & snapshots
 
-    public func profile(id: UUID) -> EQProfile? {
+    public func resolverSnapshot() -> ProfileResolverSnapshot {
+        ProfileResolverSnapshot(
+            profiles: profiles,
+            deviceBindings: deviceBindings,
+            deviceNameBindings: deviceNameBindings
+        )
+    }
+
+    public func profile(id: String) -> EQProfile? {
         profiles.first { $0.id == id }
     }
 
@@ -63,18 +266,13 @@ public final class ProfileStore: ObservableObject {
 
     // MARK: - Device bindings
 
-    /// Returns the profile bound to `uid`, defaulting unseen devices cleanly to Flat.
+    /// Returns the profile bound to `uid` (exact) or `name` (case-insensitive / substring), else Flat.
     public func profileForDevice(uid: String, name: String = "") -> EQProfile {
-        guard !uid.isEmpty else { return flatProfile }
-
-        if let boundID = deviceBindings[uid], let bound = profile(id: boundID) {
-            return bound
-        }
-        return flatProfile
+        resolverSnapshot().profileForDevice(uid: uid, name: name)
     }
 
-    /// Assigns an existing profile to an output device UID.
-    public func bindProfile(_ profileId: UUID, toDeviceUID uid: String) {
+    /// Assigns an existing profile to an exact output device UID.
+    public func bindProfile(_ profileId: String, toDeviceUID uid: String) {
         guard !uid.isEmpty, profile(id: profileId) != nil, deviceBindings[uid] != profileId else { return }
         deviceBindings[uid] = profileId
         saveNow()
@@ -97,12 +295,13 @@ public final class ProfileStore: ObservableObject {
         return true
     }
 
-    /// Creates a custom profile, copying `source` or starting flat.
+    /// Creates a custom profile, copying `source` or starting flat, with a clean unique slug ID.
     @discardableResult
     public func createProfile(name: String, from source: EQProfile? = nil) -> EQProfile {
         var created = source ?? .flat
-        created.id = UUID()
-        created.name = uniqueName(for: name, fallback: "New Profile")
+        let uniqueDisplayName = uniqueName(for: name, fallback: "New Profile")
+        created.id = uniqueID(from: uniqueDisplayName)
+        created.name = uniqueDisplayName
         created.isBuiltIn = false
         profiles.append(created)
         saveNow()
@@ -115,7 +314,7 @@ public final class ProfileStore: ObservableObject {
     }
 
     @discardableResult
-    public func renameProfile(id: UUID, name: String) -> Bool {
+    public func renameProfile(id: String, name: String) -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !EQProfile.builtInIDs.contains(id), !trimmed.isEmpty,
               let index = profiles.firstIndex(where: { $0.id == id })
@@ -126,19 +325,20 @@ public final class ProfileStore: ObservableObject {
         return true
     }
 
-    /// Deletes a custom profile and drops any device bindings pointing to it.
+    /// Deletes a custom profile and drops any device UID or name bindings pointing to it.
     @discardableResult
-    public func deleteProfile(id: UUID) -> Bool {
+    public func deleteProfile(id: String) -> Bool {
         guard !EQProfile.builtInIDs.contains(id), profiles.contains(where: { $0.id == id }) else { return false }
         profiles.removeAll { $0.id == id }
         deviceBindings = deviceBindings.filter { $0.value != id }
+        deviceNameBindings = deviceNameBindings.filter { $0.value != id }
         saveNow()
         return true
     }
 
     /// Zeroes a custom profile's curve and restores default headroom settings, keeping identity and bindings.
     @discardableResult
-    public func resetProfileToFlat(id: UUID) -> Bool {
+    public func resetProfileToFlat(id: String) -> Bool {
         guard !EQProfile.builtInIDs.contains(id),
               let index = profiles.firstIndex(where: { $0.id == id })
         else { return false }
@@ -152,7 +352,7 @@ public final class ProfileStore: ObservableObject {
         return true
     }
 
-    // MARK: - Persistence
+    // MARK: - Persistence & live hot-reload
 
     /// Cancels any pending debounce timer and writes pending edits atomically.
     public func flush() {
@@ -165,14 +365,16 @@ public final class ProfileStore: ObservableObject {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let document = ProfileDocument(
                 version: ProfileDocument.currentVersion,
-                profiles: profiles,
-                deviceBindings: deviceBindings
+                profiles: customProfiles,
+                deviceBindings: deviceBindings,
+                deviceNameBindings: deviceNameBindings
             )
             let data = try encoder.encode(document)
             try FileManager.default.createDirectory(
                 at: fileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
+            lastSyncedData = data
             try data.write(to: fileURL, options: .atomic)
             hasUnsavedChanges = false
             persistenceError = nil
@@ -200,7 +402,55 @@ public final class ProfileStore: ObservableObject {
         }
     }
 
-    private func load() {
+    private func startWatching() {
+        watcher = ConfigFileWatcher(fileURL: fileURL) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.scheduleExternalReload()
+            }
+        }
+    }
+
+    private func scheduleExternalReload() {
+        pendingReload?.cancel()
+        pendingReload = Task { [weak self, reloadDebounce] in
+            do {
+                try await Task.sleep(for: reloadDebounce)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.reloadFromDiskIfChanged()
+        }
+    }
+
+    private func reloadFromDiskIfChanged() {
+        guard FileManager.default.fileExists(atPath: fileURL.path(percentEncoded: false)) else { return }
+        guard let data = try? Data(contentsOf: fileURL) else { return }
+        // Ignore Contour's own saves and duplicate FS events for unchanged content.
+        guard data != lastSyncedData else { return }
+
+        // Safely ignore half-written or malformed external JSON without clobbering the file.
+        guard let parsed = try? parseDocument(from: data) else { return }
+
+        lastSyncedData = data
+        isWritingBlocked = false
+        persistenceError = nil
+        pendingSave?.cancel()
+        pendingSave = nil
+        hasUnsavedChanges = false
+
+        let changed = parsed.profiles != profiles
+            || parsed.deviceBindings != deviceBindings
+            || parsed.deviceNameBindings != deviceNameBindings
+        guard changed else { return }
+
+        profiles = parsed.profiles
+        deviceBindings = parsed.deviceBindings
+        deviceNameBindings = parsed.deviceNameBindings
+        externalReloadPublisher.send()
+    }
+
+    private func loadInitial() {
         guard FileManager.default.fileExists(atPath: fileURL.path(percentEncoded: false)) else { return }
 
         let data: Data
@@ -213,29 +463,44 @@ public final class ProfileStore: ObservableObject {
         }
 
         do {
-            let document = try JSONDecoder().decode(ProfileDocument.self, from: data)
-            var merged = EQProfile.builtIns
-            var seenIDs = EQProfile.builtInIDs
-
-            for var custom in document.profiles {
-                guard seenIDs.insert(custom.id).inserted else { continue }
-                custom.isBuiltIn = false
-                if custom.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    custom.name = "Custom Profile"
-                }
-                merged.append(custom)
-            }
-
-            profiles = merged
-            deviceBindings = document.deviceBindings.filter { uid, profileID in
-                !uid.isEmpty && seenIDs.contains(profileID)
-            }
+            let parsed = try parseDocument(from: data)
+            profiles = parsed.profiles
+            deviceBindings = parsed.deviceBindings
+            deviceNameBindings = parsed.deviceNameBindings
+            lastSyncedData = data
         } catch {
             preserveUnreadableFile()
         }
     }
 
-    /// Moves a damaged file aside so the user's curves can still be recovered by hand.
+    private func parseDocument(from data: Data) throws -> (
+        profiles: [EQProfile],
+        deviceBindings: [String: String],
+        deviceNameBindings: [String: String]
+    ) {
+        let document = try JSONDecoder().decode(ProfileDocument.self, from: data)
+        var merged = EQProfile.builtIns
+        var seenIDs = EQProfile.builtInIDs
+
+        for var custom in document.profiles {
+            guard !custom.id.isEmpty, seenIDs.insert(custom.id).inserted else { continue }
+            custom.isBuiltIn = false
+            if custom.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                custom.name = "Custom Profile"
+            }
+            merged.append(custom)
+        }
+
+        let validBindings = document.deviceBindings.filter { uid, profileID in
+            !uid.isEmpty && seenIDs.contains(profileID)
+        }
+        let validNameBindings = document.deviceNameBindings.filter { name, profileID in
+            !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && seenIDs.contains(profileID)
+        }
+        return (merged, validBindings, validNameBindings)
+    }
+
+    /// Moves a damaged file aside on startup so the user's curves can still be recovered by hand.
     private func preserveUnreadableFile() {
         let backupURL = fileURL.deletingPathExtension()
             .appendingPathExtension("corrupt-\(UUID().uuidString).json")
@@ -250,7 +515,7 @@ public final class ProfileStore: ObservableObject {
 
     // MARK: - Helpers
 
-    private func uniqueName(for proposed: String, fallback: String, excluding id: UUID? = nil) -> String {
+    private func uniqueName(for proposed: String, fallback: String, excluding id: String? = nil) -> String {
         let trimmed = proposed.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = trimmed.isEmpty ? fallback : trimmed
         let taken = Set(profiles.filter { $0.id != id }.map { $0.name.lowercased() })
@@ -259,6 +524,19 @@ public final class ProfileStore: ObservableObject {
         var suffix = 2
         while taken.contains(candidate.lowercased()) {
             candidate = "\(base) \(suffix)"
+            suffix += 1
+        }
+        return candidate
+    }
+
+    private func uniqueID(from name: String) -> String {
+        let base = EQProfile.slug(from: name)
+        let taken = Set(profiles.map(\.id))
+
+        var candidate = base
+        var suffix = 2
+        while taken.contains(candidate) {
+            candidate = "\(base)-\(suffix)"
             suffix += 1
         }
         return candidate

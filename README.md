@@ -15,7 +15,7 @@ Contour skips the virtual driver completely:
   - **Clean (default):** Automatically computes the exact combined 10-band cascade peak off-thread and applies matching negative preamp so heavy bass boosts never digitally clip.
   - **Punch:** Partial auto-preamp feeding a gentle zero-latency soft-clipper for louder perceived punch.
   - **Manual:** Full manual preamp control with an optional final safety ceiling.
-- **Auto-detected per-device profiles:** Remembers and switches EQ profiles automatically by CoreAudio device UID as you plug/unplug USB DACs, headphones, speakers, or displays.
+- **Auto-detected per-device profiles:** Remembers and switches EQ profiles automatically by CoreAudio device UID (or device name) with zero wrong-EQ transient as you plug/unplug USB DACs, headphones, speakers, or displays.
 - **Featherweight native UI:** Dark **Aura Noir** SwiftUI menu-bar popover with real-time response curve, precision vertical faders (Option-drag for fine `0.1 dB`, double-click to reset), and live latency/peak telemetry.
 
 ## Requirements
@@ -41,25 +41,44 @@ open build/Contour.app
 swift test
 ```
 
-### Diagnostic CLI
+### Diagnostic CLI (`contour-cli`)
 
 ```bash
-# List detected audio output devices
-swift run eqrs-cli --list-devices
+# List detected audio output devices (human-readable or JSON for scripts/agents)
+swift run contour-cli --list-devices
+swift run contour-cli --list-devices --json
 
 # Run live Process Tap diagnostics
-swift run eqrs-cli --buffer 64 --mode clean
+swift run contour-cli --buffer 64 --mode clean --preset bass-boost
+```
+
+## Runtime Configuration & Live Hot-Reload
+
+Contour stores profiles and device bindings at `~/.config/contour/profiles.json` (or `$XDG_CONFIG_HOME/contour/profiles.json` when `XDG_CONFIG_HOME` is set) and **hot-reloads external edits live** (~100 ms debounce) straight into the running DSP engine without restarting the app.
+
+Built-in profile IDs are `"flat"`, `"bass-boost"`, `"warm"`, and `"vocal-clarity"`. Custom profiles only require `name` and `gainsDb` (10 bands from `32 Hz` to `16 kHz`); `id` defaults to a slug of `name`, and `bandwidthOct`, `headroomMode`, `manualPreampDb`, and `safetyCeilingEnabled` are optional. Exact `deviceBindings` (`DeviceUID` → profile ID) take precedence over case-insensitive `deviceNameBindings` (device name or substring → profile ID):
+
+```json
+{
+  "profiles": [
+    { "name": "Studio DAC", "gainsDb": [4.5, 3.5, 2.0, 0.5, 0, 0, 0.5, 1.0, 1.5, 1.0] }
+  ],
+  "deviceNameBindings": {
+    "USB DAC": "studio-dac",
+    "MacBook Pro Speakers": "warm"
+  }
+}
 ```
 
 ## Architecture
 
 ```
 Sources/
-├── EQCoreC/      # C++20 real-time DSP kernel (DspKernel) + ObjC++ Core Audio Process Tap (TapEngine)
+├── EQCoreC/        # C++20 real-time DSP kernel (DspKernel) + ObjC++ Core Audio Process Tap (TapEngine)
 │   └── include/eq_core.h   # Single source of truth C ABI & constants
-├── EQAppCore/    # Swift profile persistence (DeviceUID auto-binding) & AudioController
-├── EQApp/        # Native SwiftUI menu-bar app (Aura Noir theme)
-└── eqrs-cli/     # Live latency & audio tap diagnostic CLI
+├── EQAppCore/      # Swift profile store (hot-reload + DeviceUID/name bindings) & AudioController
+├── EQApp/          # Native SwiftUI menu-bar app (Aura Noir theme)
+└── ContourCLI/     # Live latency, device inspection (--json), and audio tap diagnostic CLI
 ```
 
 Real-time audio safety is enforced at compile time via `[[clang::nonblocking]]` and `-Werror=function-effects`: zero heap allocations, zero locks, zero Objective-C/Swift calls, and zero logging on the audio render thread.
