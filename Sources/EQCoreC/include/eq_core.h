@@ -17,6 +17,7 @@ extern "C" {
 #define EQ_MAX_BANDWIDTH_OCT (4.0f)
 #define EQ_MIN_MANUAL_PREAMP_DB (-30.0f)
 #define EQ_MAX_MANUAL_PREAMP_DB (12.0f)
+#define EQ_WIRELESS_MIN_BUFFER_FRAMES 512
 
 static const float EQ_BAND_FREQUENCIES[EQ_NUM_BANDS] = {
     32.0f, 64.0f, 125.0f, 250.0f, 500.0f,
@@ -136,6 +137,42 @@ void eq_engine_set_device_change_callback(EqEngine* engine, EqDeviceChangeCallba
 void eq_engine_set_status_change_callback(EqEngine* engine, EqStatusChangeCallback cb, void* ctx);
 size_t eq_engine_list_output_devices(EqDeviceInfo* out_devices, size_t max_devices);
 bool eq_engine_get_default_output_device(EqDeviceInfo* out_device);
+
+// Pure engine policy helpers (used by TapEngine and directly unit-testable)
+typedef struct EqLatencyInput {
+    double sample_rate;
+    uint32_t buffer_frames;
+    uint32_t output_device_latency;
+    uint32_t output_stream_latency;
+    uint32_t output_safety_offset;
+    uint32_t target_input_latency;
+    uint32_t aggregate_input_latency;
+    uint32_t tap_stream_latency;
+    uint32_t aggregate_input_safety_offset;
+} EqLatencyInput;
+
+typedef struct EqLatencyEstimate {
+    double output_latency_ms;
+    double estimated_total_latency_ms;
+} EqLatencyEstimate;
+
+typedef struct EqOverloadBackoff {
+    int64_t last_recovery_ms;
+    uint32_t consecutive_count;
+    bool has_recovered;
+} EqOverloadBackoff;
+
+bool eq_transport_is_wireless(uint32_t transport_type);
+uint32_t eq_engine_effective_buffer_frames(
+    uint32_t target_frames,
+    uint32_t transport_type,
+    uint32_t min_range_frames,
+    uint32_t max_range_frames
+);
+EqLatencyEstimate eq_engine_compute_latency(const EqLatencyInput* input);
+void eq_overload_backoff_reset(EqOverloadBackoff* state);
+int64_t eq_overload_backoff_next_delay_ms(EqOverloadBackoff* state, int64_t now_ms);
+void eq_overload_backoff_record_recovery(EqOverloadBackoff* state, int64_t now_ms);
 
 #ifdef __cplusplus
 }

@@ -42,8 +42,12 @@ namespace {
 using contoureq::DspKernel;
 
 constexpr uint32_t kDefaultBufferFrames = 64;
+constexpr uint32_t kWirelessMinBufferFrames = EQ_WIRELESS_MIN_BUFFER_FRAMES;
 constexpr uint32_t kScratchFrames = 4096;
 constexpr int64_t kDeviceDebounceMs = 50;
+constexpr int64_t kOverloadDebounceMs = 150;
+constexpr int64_t kOverloadStableResetMs = 30000;
+constexpr int64_t kOverloadBackoffStepsMs[] = {2000, 4000, 8000, 16000, 30000};
 constexpr int64_t kServiceRestartDelayMs = 250;
 constexpr int64_t kWakeDelayMs = 750;
 constexpr int64_t kWatchdogPeriodMs = 2000;
@@ -52,6 +56,12 @@ constexpr int kMaxBackoffTicks = 32;
 constexpr int kSilentTapTicks = 3;
 constexpr auto kPeakCacheWindow = std::chrono::milliseconds(25);
 NSString* const kAggregateUIDPrefix = @"com.nodelike.contoureq.agg.";
+
+int64_t monotonicNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 // ---------------------------------------------------------------------------
 // HAL property helpers (never called from the IO thread)
@@ -405,12 +415,15 @@ struct EqEngine {
     // Everything below belongs to the control queue.
     Phase phase = Phase::Idle;
     uint32_t target_frames = kDefaultBufferFrames;
+    uint32_t effective_frames = kDefaultBufferFrames;
 
     AudioObjectID tap = kAudioObjectUnknown;
     AudioObjectID aggregate = kAudioObjectUnknown;
     AudioDeviceIOProcID proc = nullptr;
     AudioObjectID target = kAudioObjectUnknown;
     NSString* target_uid = nil;
+    uint32_t target_transport = 0;
+    size_t tap_stream_index = 0;
     NSString* notified_uid = nil;
     double built_rate = 0.0;
 
@@ -418,13 +431,27 @@ struct EqEngine {
     AudioObjectPropertyListenerBlock restart_listener = nil;
     AudioObjectPropertyListenerBlock rate_listener = nil;
     AudioObjectID rate_listener_device = kAudioObjectUnknown;
+    AudioObjectPropertyListenerBlock alive_listener = nil;
+    AudioObjectID alive_listener_device = kAudioObjectUnknown;
+    AudioObjectPropertyListenerBlock overload_listener = nil;
+    AudioObjectID overload_listener_device = kAudioObjectUnknown;
+    AudioObjectPropertyListenerBlock buffer_listener = nil;
+    AudioObjectID buffer_listener_device = kAudioObjectUnknown;
     id sleep_observer = nil;
     id wake_observer = nil;
     dispatch_source_t watchdog = nil;
+    dispatch_source_t overload_source = nil;
+
+    uint64_t audio_session = 0;
+    std::shared_ptr<std::atomic<uint64_t>> overload_session = std::make_shared<std::atomic<uint64_t>>(0);
 
     uint64_t rebuild_generation = 0;
     uint64_t device_generation = 0;
     uint64_t rate_generation = 0;
+    uint64_t overload_generation = 0;
+    uint64_t alive_generation = 0;
+    bool overload_pending = false;
+    EqOverloadBackoff overload_backoff{};
 
     struct Health {
         uint64_t callbacks = 0;
@@ -566,6 +593,7 @@ struct EqEngine {
         }
         target = output;
         target_uid = output_uid;
+        target_transport = device.transport_type;
         withMetrics([&](EqMetrics& m) {
             std::memcpy(m.active_device_uid, device.uid, sizeof(m.active_device_uid));
             std::memcpy(m.active_device_name, device.name, sizeof(m.active_device_name));
@@ -634,6 +662,7 @@ struct EqEngine {
             return failure("The aggregate device did not publish its tap and output streams");
         }
 
+        tap_stream_index = hardware_input_streams;
         setBufferSize();
 
         double rate = 0.0;
@@ -664,7 +693,12 @@ struct EqEngine {
             return osFailure("Registering the IOProc", status);
         }
         if (hardware_input_streams > 0) disableHardwareInputs(input_streams, hardware_input_streams);
+        ++audio_session;
+        overload_session->store(0, std::memory_order_release);
         addRateListener(output);
+        addAliveListener(output);
+        addOverloadListener(aggregate, audio_session);
+        addBufferSizeListener(aggregate);
 
         status = AudioDeviceStart(aggregate, proc);
         if (status != noErr) return osFailure("Starting the aggregate device", status);
@@ -675,11 +709,20 @@ struct EqEngine {
     }
 
     void setBufferSize() {
-        UInt32 frames = target_frames;
+        uint32_t min_frames = 0;
+        uint32_t max_frames = 0;
         AudioValueRange range{};
-        if (getProp(aggregate, kAudioDevicePropertyBufferFrameSizeRange, range) && range.mMaximum > 0) {
-            frames = static_cast<UInt32>(std::clamp(static_cast<double>(frames), range.mMinimum, range.mMaximum));
+        if (getProp(aggregate, kAudioDevicePropertyBufferFrameSizeRange, range) &&
+            std::isfinite(range.mMaximum) && range.mMaximum > 0.0) {
+            const double max_clamped = std::min(range.mMaximum, static_cast<double>(UINT32_MAX));
+            const double min_clamped =
+                std::isfinite(range.mMinimum) ? std::clamp(range.mMinimum, 0.0, max_clamped) : 0.0;
+            min_frames = static_cast<uint32_t>(std::ceil(min_clamped));
+            max_frames = static_cast<uint32_t>(std::floor(max_clamped));
         }
+        const UInt32 frames =
+            eq_engine_effective_buffer_frames(target_frames, target_transport, min_frames, max_frames);
+        effective_frames = frames;
         setProp(aggregate, kAudioDevicePropertyBufferFrameSize, frames);
     }
 
@@ -698,34 +741,67 @@ struct EqEngine {
     }
 
     void updateLatency(double rate) {
-        UInt32 frames = 0, device_latency = 0, safety = 0, stream_latency = 0, input_latency = 0, input_safety = 0;
-        if (!getProp(aggregate, kAudioDevicePropertyBufferFrameSize, frames) || frames == 0) frames = target_frames;
-        getProp(target, kAudioDevicePropertyLatency, device_latency, kAudioObjectPropertyScopeOutput);
-        getProp(target, kAudioDevicePropertySafetyOffset, safety, kAudioObjectPropertyScopeOutput);
-        const auto streams = getObjectList(target, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput);
-        if (!streams.empty()) getProp(streams.front(), kAudioStreamPropertyLatency, stream_latency);
-        getProp(aggregate, kAudioDevicePropertyLatency, input_latency, kAudioObjectPropertyScopeInput);
-        getProp(aggregate, kAudioDevicePropertySafetyOffset, input_safety, kAudioObjectPropertyScopeInput);
+        UInt32 frames = 0;
+        if (!getProp(aggregate, kAudioDevicePropertyBufferFrameSize, frames) || frames == 0) {
+            frames = effective_frames ? effective_frames : target_frames;
+        }
 
-        const double output_frames = static_cast<double>(device_latency) + stream_latency + safety + frames;
-        const double capture_frames = static_cast<double>(frames) + input_latency + input_safety;
+        EqLatencyInput input{};
+        input.sample_rate = rate;
+        input.buffer_frames = frames;
+
+        UInt32 value = 0;
+        if (getProp(target, kAudioDevicePropertyLatency, value, kAudioObjectPropertyScopeOutput)) {
+            input.output_device_latency = value;
+        }
+        if (getProp(target, kAudioDevicePropertySafetyOffset, value, kAudioObjectPropertyScopeOutput)) {
+            input.output_safety_offset = value;
+        }
+        const auto output_streams = getObjectList(target, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput);
+        if (!output_streams.empty() && getProp(output_streams.front(), kAudioStreamPropertyLatency, value)) {
+            input.output_stream_latency = value;
+        }
+        if (getProp(target, kAudioDevicePropertyLatency, value, kAudioObjectPropertyScopeInput)) {
+            input.target_input_latency = value;
+        }
+        if (getProp(aggregate, kAudioDevicePropertyLatency, value, kAudioObjectPropertyScopeInput)) {
+            input.aggregate_input_latency = value;
+        }
+        if (getProp(aggregate, kAudioDevicePropertySafetyOffset, value, kAudioObjectPropertyScopeInput)) {
+            input.aggregate_input_safety_offset = value;
+        }
+        const auto input_streams = getObjectList(aggregate, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput);
+        if (tap_stream_index < input_streams.size() &&
+            getProp(input_streams[tap_stream_index], kAudioStreamPropertyLatency, value)) {
+            input.tap_stream_latency = value;
+        }
+
+        const EqLatencyEstimate estimate = eq_engine_compute_latency(&input);
 
         withMetrics([&](EqMetrics& m) {
             m.sample_rate = rate;
             m.buffer_frames = frames;
-            m.output_latency_ms = output_frames * 1000.0 / rate;
-            m.estimated_total_latency_ms = (output_frames + capture_frames) * 1000.0 / rate;
+            m.output_latency_ms = estimate.output_latency_ms;
+            m.estimated_total_latency_ms = estimate.estimated_total_latency_ms;
         });
     }
 
     // Idempotent. Order matters: stop IO (unmutes other processes), then destroy outward.
     void teardownAudio() {
         ++rate_generation;
+        ++overload_generation;
+        ++alive_generation;
+        ++audio_session;
+        overload_pending = false;
         removeRateListener();
+        removeAliveListener();
+        removeOverloadListener();
+        removeBufferSizeListener();
         if (proc && aggregate != kAudioObjectUnknown) {
             AudioDeviceStop(aggregate, proc);
             AudioDeviceDestroyIOProcID(aggregate, proc);
         }
+        overload_session->store(0, std::memory_order_release);
         proc = nullptr;
         if (aggregate != kAudioObjectUnknown) AudioHardwareDestroyAggregateDevice(aggregate);
         aggregate = kAudioObjectUnknown;
@@ -733,6 +809,9 @@ struct EqEngine {
         tap = kAudioObjectUnknown;
         target = kAudioObjectUnknown;
         target_uid = nil;
+        target_transport = 0;
+        effective_frames = target_frames;
+        tap_stream_index = 0;
         built_rate = 0.0;
     }
 
@@ -772,6 +851,7 @@ struct EqEngine {
             const bool same = device == engine->target && uid && [uid isEqualToString:engine->target_uid ?: @""];
             if (same && engine->phase == Phase::Live) return;
             engine->backoff.retry_limit = 1;
+            eq_overload_backoff_reset(&engine->overload_backoff);
             engine->rebuild("Default output device changed");
         });
     }
@@ -785,6 +865,49 @@ struct EqEngine {
                 engine->rebuild("Output sample rate changed");
             }
         });
+    }
+
+    void deviceAliveChanged() {
+        if (phase != Phase::Live) return;
+        UInt32 alive = 1;
+        if (getProp(target, kAudioDevicePropertyDeviceIsAlive, alive) && alive != 0) return;
+
+        scheduleAfter(kDeviceDebounceMs, alive_generation, ^(EqEngine* engine) {
+            if (engine->phase != Phase::Live) return;
+            UInt32 still_alive = 1;
+            if (getProp(engine->target, kAudioDevicePropertyDeviceIsAlive, still_alive) && still_alive != 0) return;
+            engine->backoff.retry_limit = 1;
+            eq_overload_backoff_reset(&engine->overload_backoff);
+            engine->withMetrics([](EqMetrics& m) { ++m.recovery_count; });
+            engine->rebuild("Output device disconnected");
+        });
+    }
+
+    void processorOverloaded() {
+        if (phase != Phase::Live) return;
+        if (overload_session->load(std::memory_order_acquire) != audio_session) return;
+        if (overload_pending) return;
+
+        overload_pending = true;
+        const int64_t delay_ms = eq_overload_backoff_next_delay_ms(&overload_backoff, monotonicNowMs());
+        NSLog(@"ContourEQ: HAL processor overload on %@; scheduling recovery in %lld ms",
+              target_uid ?: @"unknown", static_cast<long long>(delay_ms));
+        scheduleAfter(delay_ms, overload_generation, ^(EqEngine* engine) {
+            engine->overload_pending = false;
+            if (engine->phase != Phase::Live) return;
+            eq_overload_backoff_record_recovery(&engine->overload_backoff, monotonicNowMs());
+            engine->withMetrics([](EqMetrics& m) { ++m.recovery_count; });
+            engine->rebuild("Audio IO overload");
+        });
+    }
+
+    void bufferSizeChanged() {
+        if (phase != Phase::Live || aggregate == kAudioObjectUnknown) return;
+        double rate = 0.0;
+        if (!getProp(aggregate, kAudioDevicePropertyNominalSampleRate, rate) || rate <= 0.0) {
+            rate = built_rate > 0.0 ? built_rate : DspKernel::kDefaultSampleRate;
+        }
+        updateLatency(rate);
     }
 
     // A restarted coreaudiod has forgotten every object and listener we had.
@@ -911,6 +1034,82 @@ struct EqEngine {
         rate_listener_device = kAudioObjectUnknown;
     }
 
+    void addAliveListener(AudioObjectID device) {
+        removeAliveListener();
+        const auto token = live;
+        if (installListener(device, kAudioDevicePropertyDeviceIsAlive, alive_listener, ^{
+                if (token->engine) token->engine->deviceAliveChanged();
+            })) {
+            alive_listener_device = device;
+        }
+    }
+
+    void removeAliveListener() {
+        removeListener(alive_listener_device, kAudioDevicePropertyDeviceIsAlive, alive_listener);
+        alive_listener_device = kAudioObjectUnknown;
+    }
+
+    void addOverloadListener(AudioObjectID device, uint64_t session) {
+        removeOverloadListener();
+        if (!overload_source) return;
+        // CoreAudio dispatches kAudioDeviceProcessorOverload synchronously from the IO thread when
+        // given a dispatch queue; passing a null queue and coalescing onto a DATA_ADD source avoids
+        // blocking the IO thread or deadlocking with AudioDeviceStop on the control queue.
+        dispatch_source_t source = overload_source;
+        const auto session_slot = overload_session;
+        AudioObjectPropertyListenerBlock block = ^(UInt32, const AudioObjectPropertyAddress*) {
+            session_slot->store(session, std::memory_order_release);
+            dispatch_source_merge_data(source, 1);
+        };
+        const auto addr = propAddress(kAudioDeviceProcessorOverload, kAudioObjectPropertyScopeWildcard);
+        if (AudioObjectAddPropertyListenerBlock(device, &addr, nullptr, block) == noErr) {
+            overload_listener = block;
+            overload_listener_device = device;
+        }
+    }
+
+    void removeOverloadListener() {
+        if (!overload_listener) return;
+        const auto addr = propAddress(kAudioDeviceProcessorOverload, kAudioObjectPropertyScopeWildcard);
+        AudioObjectRemovePropertyListenerBlock(overload_listener_device, &addr, nullptr, overload_listener);
+        overload_listener = nil;
+        overload_listener_device = kAudioObjectUnknown;
+    }
+
+    void addBufferSizeListener(AudioObjectID device) {
+        removeBufferSizeListener();
+        const auto token = live;
+        if (installListener(device, kAudioDevicePropertyBufferFrameSize, buffer_listener, ^{
+                if (token->engine) token->engine->bufferSizeChanged();
+            })) {
+            buffer_listener_device = device;
+        }
+    }
+
+    void removeBufferSizeListener() {
+        removeListener(buffer_listener_device, kAudioDevicePropertyBufferFrameSize, buffer_listener);
+        buffer_listener_device = kAudioObjectUnknown;
+    }
+
+    void startOverloadSource() {
+        if (overload_source) return;
+        overload_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, control);
+        const auto token = live;
+        dispatch_source_set_event_handler(overload_source, ^{
+            if (token->engine) {
+                @autoreleasepool {
+                    token->engine->processorOverloaded();
+                }
+            }
+        });
+        dispatch_resume(overload_source);
+    }
+
+    void stopOverloadSource() {
+        if (overload_source) dispatch_source_cancel(overload_source);
+        overload_source = nil;
+    }
+
     // Delivered on the main thread; the synchronous hop holds off sleep until teardown is done.
     void addPowerObservers() {
         if (sleep_observer) return;
@@ -969,6 +1168,8 @@ struct EqEngine {
         if (!live->engine) return false;
         stopInternal(false);
         target_frames = frames ? frames : kDefaultBufferFrames;
+        effective_frames = target_frames;
+        startOverloadSource();
         addSystemListeners();
         addPowerObservers();
         startWatchdog();
@@ -981,12 +1182,17 @@ struct EqEngine {
         ++rebuild_generation;
         ++device_generation;
         ++rate_generation;
+        ++overload_generation;
+        ++alive_generation;
+        overload_pending = false;
+        eq_overload_backoff_reset(&overload_backoff);
         notified_uid = nil;
         backoff = {};
         stopWatchdog();
         removePowerObservers();
         removeSystemListeners();
         teardownAudio();
+        stopOverloadSource();
         if (!emit_stopped) return;
         EqEngineStatus previous = EQ_STATUS_STOPPED;
         withMetrics([&](EqMetrics& m) { previous = m.status; });
@@ -1121,6 +1327,95 @@ size_t eq_engine_list_output_devices(EqDeviceInfo* out_devices, size_t max_devic
 bool eq_engine_get_default_output_device(EqDeviceInfo* out_device) {
     if (!out_device) return false;
     @autoreleasepool { return fillDeviceInfo(defaultOutputDevice(), *out_device); }
+}
+
+bool eq_transport_is_wireless(uint32_t transport_type) {
+    switch (transport_type) {
+        case kAudioDeviceTransportTypeBluetooth:
+        case kAudioDeviceTransportTypeBluetoothLE:
+        case kAudioDeviceTransportTypeAirPlay:
+#ifdef kAudioDeviceTransportTypeBluetoothA2DP
+        case kAudioDeviceTransportTypeBluetoothA2DP:
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+
+uint32_t eq_engine_effective_buffer_frames(
+    uint32_t target_frames,
+    uint32_t transport_type,
+    uint32_t min_range_frames,
+    uint32_t max_range_frames
+) {
+    uint32_t frames = target_frames ? target_frames : kDefaultBufferFrames;
+    if (eq_transport_is_wireless(transport_type)) {
+        frames = std::max(frames, kWirelessMinBufferFrames);
+    }
+    if (max_range_frames > 0) {
+        const uint32_t lo = std::min(min_range_frames, max_range_frames);
+        frames = std::clamp(frames, lo, max_range_frames);
+    }
+    return frames;
+}
+
+EqLatencyEstimate eq_engine_compute_latency(const EqLatencyInput* input) {
+    EqLatencyEstimate out{};
+    if (!input || !std::isfinite(input->sample_rate) || input->sample_rate <= 0.0) return out;
+
+    // A device-bound Process Tap captures audio before the output device's hardware/A2DP
+    // transmitter, and hardware input streams on the aggregate are disabled. CoreAudio often
+    // mirrors the output sub-device's latency into aggregate Input kAudioDevicePropertyLatency
+    // (e.g. Bluetooth A2DP's 9900-frame transmit buffer), so subtract any already-counted
+    // device latency rather than double-counting it on the capture side.
+    const uint32_t mirrored = std::max(input->output_device_latency, input->target_input_latency);
+    const uint32_t tap_device_latency =
+        input->aggregate_input_latency > mirrored ? (input->aggregate_input_latency - mirrored) : 0;
+
+    const double output_frames = static_cast<double>(input->output_device_latency) +
+                                 input->output_stream_latency + input->output_safety_offset + input->buffer_frames;
+    const double capture_frames = static_cast<double>(input->buffer_frames) + tap_device_latency +
+                                  input->tap_stream_latency + input->aggregate_input_safety_offset;
+
+    out.output_latency_ms = output_frames * 1000.0 / input->sample_rate;
+    out.estimated_total_latency_ms = (output_frames + capture_frames) * 1000.0 / input->sample_rate;
+    return out;
+}
+
+void eq_overload_backoff_reset(EqOverloadBackoff* state) {
+    if (!state) return;
+    state->last_recovery_ms = 0;
+    state->consecutive_count = 0;
+    state->has_recovered = false;
+}
+
+int64_t eq_overload_backoff_next_delay_ms(EqOverloadBackoff* state, int64_t now_ms) {
+    if (!state || !state->has_recovered) return kOverloadDebounceMs;
+
+    const int64_t elapsed = now_ms >= state->last_recovery_ms ? (now_ms - state->last_recovery_ms) : 0;
+    if (elapsed >= kOverloadStableResetMs) {
+        state->consecutive_count = 0;
+        return kOverloadDebounceMs;
+    }
+    if (state->consecutive_count == 0) return kOverloadDebounceMs;
+
+    constexpr size_t kStepCount = sizeof(kOverloadBackoffStepsMs) / sizeof(kOverloadBackoffStepsMs[0]);
+    const size_t idx = std::min(static_cast<size_t>(state->consecutive_count - 1), kStepCount - 1);
+    const int64_t cooldown = kOverloadBackoffStepsMs[idx];
+    const int64_t remaining = cooldown > elapsed ? (cooldown - elapsed) : 0;
+    return std::max(kOverloadDebounceMs, remaining);
+}
+
+void eq_overload_backoff_record_recovery(EqOverloadBackoff* state, int64_t now_ms) {
+    if (!state) return;
+    state->has_recovered = true;
+    state->last_recovery_ms = now_ms;
+    constexpr uint32_t kMaxConsecutive =
+        static_cast<uint32_t>(sizeof(kOverloadBackoffStepsMs) / sizeof(kOverloadBackoffStepsMs[0]));
+    if (state->consecutive_count < kMaxConsecutive) {
+        ++state->consecutive_count;
+    }
 }
 
 }  // extern "C"
