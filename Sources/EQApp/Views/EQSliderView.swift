@@ -129,9 +129,6 @@ private struct FaderTrackView: View {
     let isHighlighted: Bool
 
     var body: some View {
-        let levels = telemetry.value.bandLevelsDbfs
-        let levelDb = levels.indices.contains(bandIndex) ? levels[bandIndex] : EngineTelemetry.silenceDb
-
         Canvas { context, size in
             let groove = FaderGeometry.groove(in: size)
             func y(_ db: Float) -> Double {
@@ -155,13 +152,6 @@ private struct FaderTrackView: View {
                 width: Self.stemWidth,
                 height: abs(y(gainDb) - y(0))
             )
-            let haloGradient = Gradient(stops: [
-                .init(color: Theme.live.opacity(0.05), location: 0.0),
-                .init(color: Theme.live.opacity(0.10), location: 0.85),
-                .init(color: Theme.warn.opacity(0.14), location: 0.90),
-                .init(color: Theme.danger.opacity(0.18), location: 0.985),
-                .init(color: Theme.danger.opacity(0.22), location: 1.0),
-            ])
             context.fill(
                 Path(roundedRect: stem, cornerRadius: Self.stemWidth / 2),
                 with: .color(isActive ? Theme.acc.opacity(isHighlighted ? 0.8 : 0.6) : Theme.line)
