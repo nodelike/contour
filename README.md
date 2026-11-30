@@ -10,7 +10,9 @@
   <a href="https://github.com/nodelike/contoureq/releases/latest"><strong>Download for macOS (15+)</strong></a>
 </p>
 
----
+<p align="center">
+  <img src="brand/screenshot.png" width="720" alt="ContourEQ menu-bar equalizer on macOS" />
+</p>
 
 - **No virtual audio drivers** — works natively with macOS with no system extensions, restarts, or stuck-muted audio.
 - **Ultra-low latency** — ~5–6 ms at 64 frames, so video and games stay in sync.
