@@ -1,9 +1,9 @@
 import EQAppCore
 import SwiftUI
 
-/// The live combined response with a gradient fill towards the 0 dB line.
+/// Live combined EQ response plot with an Aura Noir violet curve and soft gradient fill.
 struct ResponseCurveView: View {
-    /// dB values evenly spaced across the plot width.
+    /// dB values evenly spaced across the plot width, aligned with the 10 fader columns.
     let values: [Float]
     let isActive: Bool
 
@@ -14,16 +14,24 @@ struct ResponseCurveView: View {
 
             func y(_ db: Float) -> CGFloat {
                 let clamped = min(max(CGFloat(db), -range), range)
-                return midY - clamped / range * (midY - 1)
+                return midY - clamped / range * (midY - 2)
             }
 
-            let columns = EQBands.frequenciesHz.count
+            // Subtle vertical column guides aligned with each fader center.
+            let columns = EQBands.count
             for column in 0..<columns {
                 let x = (CGFloat(column) + 0.5) * size.width / CGFloat(columns)
                 let line = Path(CGRect(x: x - 0.5, y: 0, width: 1, height: size.height))
-                context.fill(line, with: .color(Theme.line.opacity(0.5)))
+                context.fill(line, with: .color(Theme.line.opacity(0.45)))
             }
 
+            // Subtle ±12 dB horizontal reference hairlines.
+            for refDb: Float in [12, -12] {
+                let line = Path(CGRect(x: 0, y: y(refDb) - 0.5, width: size.width, height: 1))
+                context.fill(line, with: .color(Theme.line.opacity(0.35)))
+            }
+
+            // 0 dB center axis.
             var zero = Path()
             zero.move(to: CGPoint(x: 0, y: midY))
             zero.addLine(to: CGPoint(x: size.width, y: midY))
@@ -49,12 +57,26 @@ struct ResponseCurveView: View {
             context.fill(
                 area,
                 with: .linearGradient(
-                    Gradient(colors: [tint.opacity(Theme.lineOpacity), fill, tint.opacity(Theme.lineOpacity)]),
+                    Gradient(colors: [
+                        tint.opacity(Theme.lineOpacity),
+                        tint.opacity(Theme.dimOpacity),
+                        tint.opacity(Theme.lineOpacity),
+                    ]),
                     startPoint: .zero,
                     endPoint: CGPoint(x: 0, y: size.height)
                 )
             )
-            context.stroke(curve, with: .color(tint), style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+
+            context.drawLayer { layer in
+                if isActive {
+                    layer.addFilter(.shadow(color: Theme.acc.opacity(0.55), radius: 4))
+                }
+                layer.stroke(
+                    curve,
+                    with: .color(tint),
+                    style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round)
+                )
+            }
         }
         .background(Theme.bgDim, in: .rect(cornerRadius: 6))
         .clipShape(.rect(cornerRadius: 6))

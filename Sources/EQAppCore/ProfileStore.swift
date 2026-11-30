@@ -1,15 +1,24 @@
 import Foundation
 
-/// Owns every profile and the output-device bindings, and persists them as JSON.
+/// On-disk layout of `profiles.json`.
+private struct ProfileDocument: Codable {
+    static let currentVersion = 1
+
+    var version: Int
+    var profiles: [EQProfile]
+    var deviceBindings: [String: UUID]
+}
+
+/// Owns every EQ profile and per-output-device binding, persisting them atomically as JSON.
 ///
-/// Bindings are keyed by CoreAudio `DeviceUID`. Structural changes (create, bind,
-/// rename, delete) are written immediately; `updateProfile(_:)` is debounced
-/// because faders call it continuously. Call `flush()` before quitting.
+/// Bindings are keyed by CoreAudio `DeviceUID`. Every unseen output device starts cleanly on
+/// **Flat**; structural edits (create, bind, rename, delete, reset) persist immediately, while
+/// continuous fader drags (`updateProfile(_:)`) are debounced. Call `flush()` before exit.
 @MainActor
 public final class ProfileStore: ObservableObject {
     @Published public private(set) var profiles: [EQProfile]
     @Published public private(set) var deviceBindings: [String: UUID]
-    /// The latest load or save problem, if any.
+    /// Latest load or save error, if any.
     @Published public private(set) var persistenceError: String?
 
     public let fileURL: URL
@@ -17,7 +26,7 @@ public final class ProfileStore: ObservableObject {
     private let saveDelay: Duration
     private var pendingSave: Task<Void, Never>?
     private var hasUnsavedChanges = false
-    /// Set when an existing file couldn't be read or moved aside, so it's never overwritten.
+    /// Prevents overwriting an existing file that couldn't be read or backed up.
     private var isWritingBlocked = false
 
     public nonisolated static var defaultFileURL: URL {
@@ -40,36 +49,31 @@ public final class ProfileStore: ObservableObject {
         profiles.first { $0.id == id }
     }
 
+    public var builtInProfiles: [EQProfile] {
+        profiles.filter(\.isBuiltIn)
+    }
+
+    public var customProfiles: [EQProfile] {
+        profiles.filter { !$0.isBuiltIn }
+    }
+
     public var flatProfile: EQProfile {
         profile(id: EQProfile.flatID) ?? .flat
     }
 
     // MARK: - Device bindings
 
-    /// Returns the profile bound to a device, auto-detecting and binding one for unseen devices.
-    public func profileForDevice(uid: String, name: String) -> EQProfile {
+    /// Returns the profile bound to `uid`, defaulting unseen devices cleanly to Flat.
+    public func profileForDevice(uid: String, name: String = "") -> EQProfile {
         guard !uid.isEmpty else { return flatProfile }
 
         if let boundID = deviceBindings[uid], let bound = profile(id: boundID) {
             return bound
         }
-
-        let detected: EQProfile
-        if name.localizedCaseInsensitiveContains("AP6") {
-            detected = restoredBuiltIn(.ap6S15)
-        } else if ["MacBook", "Built-in", "Speakers"].contains(where: name.localizedCaseInsensitiveContains) {
-            detected = restoredBuiltIn(.macBookSpeakers)
-        } else {
-            detected = EQProfile(name: uniqueName(for: name, fallback: "Output Device"))
-            profiles.append(detected)
-        }
-
-        deviceBindings[uid] = detected.id
-        saveNow()
-        return detected
+        return flatProfile
     }
 
-    /// Assigns an existing profile to a device.
+    /// Assigns an existing profile to an output device UID.
     public func bindProfile(_ profileId: UUID, toDeviceUID uid: String) {
         guard !uid.isEmpty, profile(id: profileId) != nil, deviceBindings[uid] != profileId else { return }
         deviceBindings[uid] = profileId
@@ -78,7 +82,7 @@ public final class ProfileStore: ObservableObject {
 
     // MARK: - CRUD
 
-    /// Saves edits to an existing profile. Returns `false` for unknown or protected profiles.
+    /// Saves edits to an existing custom profile. Returns `false` for unknown or protected presets.
     @discardableResult
     public func updateProfile(_ profile: EQProfile) -> Bool {
         guard !profile.isProtected,
@@ -86,14 +90,14 @@ public final class ProfileStore: ObservableObject {
         else { return false }
 
         var updated = profile
-        updated.isBuiltIn = profiles[index].isBuiltIn
+        updated.isBuiltIn = false
         guard updated != profiles[index] else { return true }
         profiles[index] = updated
         scheduleSave()
         return true
     }
 
-    /// Creates a user profile, copying the settings of `source` or starting flat.
+    /// Creates a custom profile, copying `source` or starting flat.
     @discardableResult
     public func createProfile(name: String, from source: EQProfile? = nil) -> EQProfile {
         var created = source ?? .flat
@@ -113,7 +117,7 @@ public final class ProfileStore: ObservableObject {
     @discardableResult
     public func renameProfile(id: UUID, name: String) -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard id != EQProfile.flatID, !trimmed.isEmpty,
+        guard !EQProfile.builtInIDs.contains(id), !trimmed.isEmpty,
               let index = profiles.firstIndex(where: { $0.id == id })
         else { return false }
 
@@ -122,24 +126,27 @@ public final class ProfileStore: ObservableObject {
         return true
     }
 
-    /// Deletes a profile. Devices bound to it are auto-detected again when next seen.
+    /// Deletes a custom profile and drops any device bindings pointing to it.
     @discardableResult
     public func deleteProfile(id: UUID) -> Bool {
-        guard id != EQProfile.flatID, profiles.contains(where: { $0.id == id }) else { return false }
+        guard !EQProfile.builtInIDs.contains(id), profiles.contains(where: { $0.id == id }) else { return false }
         profiles.removeAll { $0.id == id }
         deviceBindings = deviceBindings.filter { $0.value != id }
         saveNow()
         return true
     }
 
-    /// Zeroes the curve and restores default headroom settings, keeping identity and bindings.
+    /// Zeroes a custom profile's curve and restores default headroom settings, keeping identity and bindings.
     @discardableResult
     public func resetProfileToFlat(id: UUID) -> Bool {
-        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return false }
+        guard !EQProfile.builtInIDs.contains(id),
+              let index = profiles.firstIndex(where: { $0.id == id })
+        else { return false }
+
         var reset = EQProfile.flat
         reset.id = id
         reset.name = profiles[index].name
-        reset.isBuiltIn = profiles[index].isBuiltIn
+        reset.isBuiltIn = false
         profiles[index] = reset
         saveNow()
         return true
@@ -147,7 +154,7 @@ public final class ProfileStore: ObservableObject {
 
     // MARK: - Persistence
 
-    /// Writes any pending changes atomically.
+    /// Cancels any pending debounce timer and writes pending edits atomically.
     public func flush() {
         pendingSave?.cancel()
         pendingSave = nil
@@ -188,6 +195,7 @@ public final class ProfileStore: ObservableObject {
             } catch {
                 return
             }
+            guard !Task.isCancelled else { return }
             self?.flush()
         }
     }
@@ -206,11 +214,21 @@ public final class ProfileStore: ObservableObject {
 
         do {
             let document = try JSONDecoder().decode(ProfileDocument.self, from: data)
-            var loaded = document.profiles
-            if let index = loaded.firstIndex(where: { $0.id == EQProfile.flatID }) {
-                loaded[index] = .flat
-            } else {
-                loaded.append(.flat)
+            var merged = EQProfile.builtIns
+            var seenIDs = EQProfile.builtInIDs
+
+            for var custom in document.profiles {
+                guard seenIDs.insert(custom.id).inserted else { continue }
+                custom.isBuiltIn = false
+                if custom.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    custom.name = "Custom Profile"
+                }
+                merged.append(custom)
+            }
+
+            profiles = merged
+            deviceBindings = document.deviceBindings.filter { uid, profileID in
+                !uid.isEmpty && seenIDs.contains(profileID)
             }
             profiles = loaded
             deviceBindings = document.deviceBindings

@@ -1,6 +1,6 @@
 import AppKit
 
-// Top-level code runs on the main thread; `run()` keeps the delegate alive.
+// Top-level code runs on the main thread; `run()` retains the delegate for the app's lifetime.
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     let delegate = AppDelegate()

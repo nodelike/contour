@@ -4,31 +4,46 @@ import XCTest
 
 @MainActor
 final class ProfileStoreTests: XCTestCase {
-    private let s15Curve: [Float] = [12.7, 13.4, 11.1, 1.8, 3.4, 5.6, 5.6, 4.3, 1.7, 9.4]
-    private let flatCurve = [Float](repeating: 0, count: 10)
+    private let flatCurve = [Float](repeating: 0, count: EQBands.count)
 
     private var directory: URL!
     private var fileURL: URL { directory.appending(path: "nested/profiles.json") }
+    private var defaultsSuiteName: String!
+    private var defaults: UserDefaults!
 
     override func setUp() async throws {
         directory = FileManager.default.temporaryDirectory
             .appending(path: "contour-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defaultsSuiteName = "com.nodelike.contour.tests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: defaultsSuiteName)
     }
 
     override func tearDown() async throws {
         try? FileManager.default.removeItem(at: directory)
+        if let defaultsSuiteName {
+            UserDefaults.standard.removePersistentDomain(forName: defaultsSuiteName)
+        }
     }
 
     private func makeStore(saveDelay: Duration = .zero) -> ProfileStore {
         ProfileStore(fileURL: fileURL, saveDelay: saveDelay)
     }
 
-    // MARK: - Defaults and auto-detection
+    private func makeController(saveDelay: Duration = .zero) -> AudioController {
+        AudioController(profileStore: makeStore(saveDelay: saveDelay), defaults: defaults)
+    }
 
-    func testFreshStoreHasBuiltIns() {
+    // MARK: - Universal built-ins & default device behavior
+
+    func testFreshStoreHasUniversalBuiltIns() {
         let store = makeStore()
-        XCTAssertEqual(store.profiles.map(\.name), ["AP6 · Letshuoer S15", "MacBook Speakers", "Flat"])
+        XCTAssertEqual(
+            store.profiles.map(\.name),
+            ["Flat", "Bass Boost", "Warm", "Vocal Clarity"]
+        )
         XCTAssertTrue(store.profiles.allSatisfy(\.isBuiltIn))
+        XCTAssertTrue(store.profiles.allSatisfy(\.isProtected))
+        XCTAssertTrue(store.customProfiles.isEmpty)
         XCTAssertTrue(store.deviceBindings.isEmpty)
         XCTAssertEqual(
             ProfileStore.defaultFileURL.pathComponents.suffix(3),
@@ -36,124 +51,135 @@ final class ProfileStoreTests: XCTestCase {
         )
     }
 
-    func testAP6DetectionLoadsExactS15Curve() {
-        let store = makeStore()
-        for (uid, name) in [("usb:ap6", "AP6"), ("usb:ap6-lower", "TempoTec ap6 USB")] {
-            let profile = store.profileForDevice(uid: uid, name: name)
-            XCTAssertEqual(profile.id, EQProfile.ap6S15ID)
-            XCTAssertEqual(profile.name, "AP6 · Letshuoer S15")
-            XCTAssertEqual(profile.gainsDb, s15Curve)
-            XCTAssertEqual(profile.bandwidthOct, 0.5)
-            XCTAssertEqual(profile.headroomMode, .clean)
-            XCTAssertEqual(store.deviceBindings[uid], profile.id)
-        }
-    }
-
-    func testMacBookSpeakersBindSeparateFlatProfile() {
+    func testUnseenDevicesStartOnFlatWithoutCreatingClutter() {
         let store = makeStore()
         for (uid, name) in [
             ("BuiltInSpeakerDevice", "MacBook Pro Speakers"),
-            ("builtin-2", "Built-in Output"),
-            ("ext", "External Speakers"),
+            ("usb:dac-1", "USB DAC"),
+            ("bt:airpods", "AirPods Pro"),
         ] {
             let profile = store.profileForDevice(uid: uid, name: name)
-            XCTAssertEqual(profile.id, EQProfile.macBookSpeakersID, name)
+            XCTAssertEqual(profile.id, EQProfile.flatID)
             XCTAssertEqual(profile.gainsDb, flatCurve)
             XCTAssertEqual(profile.headroomMode, .clean)
         }
-    }
-
-    func testUnknownDeviceGetsDedicatedProfile() {
-        let store = makeStore()
-        let first = store.profileForDevice(uid: "usb:1", name: "FiiO K7")
-        XCTAssertEqual(first.name, "FiiO K7")
-        XCTAssertEqual(first.gainsDb, flatCurve)
-        XCTAssertFalse(first.isBuiltIn)
-        XCTAssertEqual(store.profileForDevice(uid: "usb:1", name: "FiiO K7").id, first.id)
-
-        let twin = store.profileForDevice(uid: "usb:2", name: "FiiO K7")
-        XCTAssertNotEqual(twin.id, first.id)
-        XCTAssertEqual(twin.name, "FiiO K7 2")
-
-        XCTAssertEqual(store.profileForDevice(uid: "usb:3", name: "  ").name, "Output Device")
+        XCTAssertEqual(store.profiles.count, EQProfile.builtIns.count)
+        XCTAssertTrue(store.deviceBindings.isEmpty)
     }
 
     func testEmptyUIDIsNeverBound() {
         let store = makeStore()
-        XCTAssertEqual(store.profileForDevice(uid: "", name: "AP6").id, EQProfile.flatID)
-        store.bindProfile(EQProfile.ap6S15ID, toDeviceUID: "")
+        XCTAssertEqual(store.profileForDevice(uid: "", name: "USB DAC").id, EQProfile.flatID)
+        store.bindProfile(EQProfile.bassBoostID, toDeviceUID: "")
         XCTAssertTrue(store.deviceBindings.isEmpty)
     }
 
-    // MARK: - Per-device independence
-
-    func testSwitchingDevicesPreservesIndependentEdits() {
+    func testManualBindingOverridesDefaultAndRejectsUnknownID() {
         let store = makeStore()
-
-        var ap6 = store.profileForDevice(uid: "ap6", name: "AP6")
-        ap6.gainsDb[0] = 10
-        XCTAssertTrue(store.updateProfile(ap6))
-
-        var speakers = store.profileForDevice(uid: "mbp", name: "MacBook Pro Speakers")
-        XCTAssertEqual(speakers.gainsDb, flatCurve)
-        speakers.gainsDb[9] = -4.5
-        speakers.headroomMode = .punch
-        XCTAssertTrue(store.updateProfile(speakers))
-
-        var dac = store.profileForDevice(uid: "dac", name: "USB DAC")
-        XCTAssertEqual(dac.gainsDb, flatCurve)
-        dac.gainsDb[4] = 6
-        dac.bandwidthOct = 1
-        XCTAssertTrue(store.updateProfile(dac))
-
-        let ap6Again = store.profileForDevice(uid: "ap6", name: "AP6")
-        XCTAssertEqual(ap6Again.gainsDb, [10] + s15Curve.dropFirst())
-        XCTAssertEqual(ap6Again.headroomMode, .clean)
-
-        let speakersAgain = store.profileForDevice(uid: "mbp", name: "MacBook Pro Speakers")
-        XCTAssertEqual(speakersAgain.gainsDb[9], -4.5)
-        XCTAssertEqual(speakersAgain.gainsDb[0], 0)
-        XCTAssertEqual(speakersAgain.headroomMode, .punch)
-
-        let dacAgain = store.profileForDevice(uid: "dac", name: "USB DAC")
-        XCTAssertEqual(dacAgain.gainsDb[4], 6)
-        XCTAssertEqual(dacAgain.bandwidthOct, 1)
-    }
-
-    func testManualBindingOverridesAutoDetection() {
-        let store = makeStore()
-        _ = store.profileForDevice(uid: "mbp", name: "MacBook Pro Speakers")
-        store.bindProfile(EQProfile.ap6S15ID, toDeviceUID: "mbp")
-        XCTAssertEqual(store.profileForDevice(uid: "mbp", name: "MacBook Pro Speakers").id, EQProfile.ap6S15ID)
+        store.bindProfile(EQProfile.warmID, toDeviceUID: "mbp")
+        XCTAssertEqual(store.profileForDevice(uid: "mbp", name: "MacBook Pro Speakers").id, EQProfile.warmID)
 
         store.bindProfile(UUID(), toDeviceUID: "mbp")
-        XCTAssertEqual(store.deviceBindings["mbp"], EQProfile.ap6S15ID)
+        XCTAssertEqual(store.deviceBindings["mbp"], EQProfile.warmID)
+    }
+
+    // MARK: - Controller per-device auto-fork & switching
+
+    func testEditingBuiltInForksPersonalProfilePerOutputDevice() {
+        let controller = makeController()
+        let speakers = OutputDevice(uid: "uid:speakers", name: "MacBook Pro Speakers", connection: .builtIn)
+        let dac = OutputDevice(uid: "uid:dac", name: "USB DAC", connection: .usb)
+
+        // Speakers start on Flat; first slider tweak forks and binds a "MacBook Pro Speakers" profile.
+        controller.adopt(speakers)
+        XCTAssertEqual(controller.activeProfile.id, EQProfile.flatID)
+
+        controller.setGain(4.5, band: 0)
+        let speakersProfile = controller.activeProfile
+        XCTAssertFalse(speakersProfile.isProtected)
+        XCTAssertEqual(speakersProfile.name, "MacBook Pro Speakers")
+        XCTAssertEqual(speakersProfile.gainsDb[0], 4.5)
+        XCTAssertEqual(controller.profileStore.deviceBindings[speakers.uid], speakersProfile.id)
+
+        // Switching to a second unseen output starts cleanly on Flat; tweaking forks "USB DAC".
+        controller.adopt(dac)
+        XCTAssertEqual(controller.activeProfile.id, EQProfile.flatID)
+
+        controller.selectProfile(id: EQProfile.bassBoostID)
+        controller.setGain(6.0, band: 1)
+        let dacProfile = controller.activeProfile
+        XCTAssertEqual(dacProfile.name, "USB DAC")
+        XCTAssertEqual(dacProfile.gainsDb[0], EQProfile.bassBoost.gainsDb[0])
+        XCTAssertEqual(dacProfile.gainsDb[1], 6.0)
+        XCTAssertEqual(controller.profileStore.deviceBindings[dac.uid], dacProfile.id)
+
+        // Switching back restores each output device's independent EQ profile.
+        controller.adopt(speakers)
+        XCTAssertEqual(controller.activeProfile.id, speakersProfile.id)
+        XCTAssertEqual(controller.activeProfile.gainsDb[0], 4.5)
+
+        controller.adopt(dac)
+        XCTAssertEqual(controller.activeProfile.id, dacProfile.id)
+        XCTAssertEqual(controller.activeProfile.gainsDb[1], 6.0)
+    }
+
+    func testDeletingActiveCustomProfileReturnsDeviceToFlat() {
+        let controller = makeController()
+        let dac = OutputDevice(uid: "uid:dac", name: "USB DAC", connection: .usb)
+        controller.adopt(dac)
+        controller.setGain(3.0, band: 2)
+        let customID = controller.activeProfile.id
+
+        controller.deleteActiveProfile()
+        XCTAssertNil(controller.profileStore.profile(id: customID))
+        XCTAssertEqual(controller.activeProfile.id, EQProfile.flatID)
+        XCTAssertEqual(controller.profileStore.deviceBindings[dac.uid], EQProfile.flatID)
+    }
+
+    func testVirtualDeviceTipVisibilityAndDismissal() {
+        let controller = makeController()
+        let physical = OutputDevice(uid: "uid:hw", name: "USB DAC", connection: .usb, isVirtual: false)
+        let virtual = OutputDevice(uid: "uid:virt", name: "BlackHole 2ch", connection: .virtual, isVirtual: true)
+
+        controller.adopt(physical)
+        XCTAssertFalse(controller.isUsingVirtualDevice)
+        XCTAssertFalse(controller.showsVirtualDeviceTip)
+
+        controller.adopt(virtual)
+        XCTAssertTrue(controller.isUsingVirtualDevice)
+        XCTAssertTrue(controller.showsVirtualDeviceTip)
+
+        controller.dismissVirtualDeviceTip()
+        XCTAssertFalse(controller.showsVirtualDeviceTip)
     }
 
     // MARK: - Persistence
 
-    func testPersistenceReloadsFromDisk() throws {
+    func testPersistenceReloadsFromDisk() {
         let store = makeStore()
-        var dac = store.profileForDevice(uid: "dac", name: "USB DAC")
+        var dac = store.createProfile(name: "USB DAC")
         dac.gainsDb[2] = -7.3
         dac.headroomMode = .manual
         dac.manualPreampDb = -9
         dac.safetyCeilingEnabled = false
         store.updateProfile(dac)
-        let custom = store.createProfile(name: "Night", from: .ap6S15)
-        store.bindProfile(custom.id, toDeviceUID: "hdmi")
+        store.bindProfile(dac.id, toDeviceUID: "dac")
+
+        let night = store.createProfile(name: "Night", from: .warm)
+        store.bindProfile(night.id, toDeviceUID: "hdmi")
+        store.flush()
 
         let reloaded = makeStore()
         XCTAssertEqual(reloaded.profiles, store.profiles)
         XCTAssertEqual(reloaded.deviceBindings, store.deviceBindings)
         XCTAssertEqual(reloaded.profile(id: dac.id), dac)
-        XCTAssertEqual(reloaded.profileForDevice(uid: "hdmi", name: "TV").id, custom.id)
+        XCTAssertEqual(reloaded.profileForDevice(uid: "hdmi", name: "TV").id, night.id)
         XCTAssertNil(reloaded.persistenceError)
     }
 
     func testDebouncedEditsAreWrittenOnFlush() {
         let store = makeStore(saveDelay: .seconds(60))
-        var profile = store.profileForDevice(uid: "dac", name: "USB DAC")
+        var profile = store.createProfile(name: "USB DAC")
         profile.gainsDb[0] = 3
         store.updateProfile(profile)
         XCTAssertEqual(makeStore().profile(id: profile.id)?.gainsDb[0], 0)
@@ -162,9 +188,9 @@ final class ProfileStoreTests: XCTestCase {
         XCTAssertEqual(makeStore().profile(id: profile.id)?.gainsDb[0], 3)
     }
 
-    func testDebouncedEditsAreWrittenAfterTheDelay() async throws {
+    func testDebouncedEditsAreWrittenAfterDelay() async throws {
         let store = makeStore(saveDelay: .milliseconds(20))
-        var profile = store.profileForDevice(uid: "dac", name: "USB DAC")
+        var profile = store.createProfile(name: "USB DAC")
         profile.gainsDb[0] = 5
         store.updateProfile(profile)
 
@@ -191,12 +217,14 @@ final class ProfileStoreTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: backup, encoding: .utf8), "not json")
     }
 
-    func testHandEditedValuesAreClampedAndFlatStaysFlat() throws {
-        let id = UUID()
+    func testHandEditedValuesAreSanitizedAndBuiltInsStayCanonical() throws {
+        let customID = UUID()
         let json = """
-        {"version":1,"deviceBindings":{"gone":"\(UUID().uuidString)"},"profiles":[
-          {"id":"\(id.uuidString)","name":"Wild","gainsDb":[99,-99,3],"bandwidthOct":0},
-          {"id":"\(EQProfile.flatID.uuidString)","name":"Tampered","gainsDb":[9]}
+        {"version":1,"deviceBindings":{"gone":"\(UUID().uuidString)","":"\(customID.uuidString)"},"profiles":[
+          {"id":"\(customID.uuidString)","name":"Wild","gainsDb":[99,-99,3],"bandwidthOct":0,"manualPreampDb":-99},
+          {"id":"\(customID.uuidString)","name":"Duplicate","gainsDb":[1]},
+          {"id":"\(EQProfile.flatID.uuidString)","name":"Tampered","gainsDb":[9]},
+          {"id":"\(EQProfile.bassBoostID.uuidString)","name":"Tampered Bass","gainsDb":[-9]}
         ]}
         """
         try FileManager.default.createDirectory(
@@ -205,17 +233,23 @@ final class ProfileStoreTests: XCTestCase {
         try Data(json.utf8).write(to: fileURL)
 
         let store = makeStore()
-        let wild = try XCTUnwrap(store.profile(id: id))
+        let wild = try XCTUnwrap(store.profile(id: customID))
+        XCTAssertEqual(wild.name, "Wild")
         XCTAssertEqual(wild.gainsDb, [24, -24, 3, 0, 0, 0, 0, 0, 0, 0])
         XCTAssertEqual(wild.bandwidthOct, EQBands.bandwidthRange.lowerBound)
+        XCTAssertEqual(wild.manualPreampDb, EQBands.manualPreampRange.lowerBound)
         XCTAssertEqual(wild.headroomMode, .clean)
         XCTAssertTrue(wild.safetyCeilingEnabled)
-        XCTAssertEqual(store.flatProfile, .flat)
-        // A binding to a missing profile falls back to auto-detection.
-        XCTAssertEqual(store.profileForDevice(uid: "gone", name: "AP6").id, EQProfile.ap6S15ID)
+        XCTAssertFalse(wild.isBuiltIn)
+
+        // Duplicates are dropped, built-ins remain canonical, and dangling/empty bindings are pruned.
+        XCTAssertEqual(store.profiles.filter { $0.id == customID }.count, 1)
+        XCTAssertEqual(store.builtInProfiles, EQProfile.builtIns)
+        XCTAssertTrue(store.deviceBindings.isEmpty)
+        XCTAssertEqual(store.profileForDevice(uid: "gone", name: "USB DAC").id, EQProfile.flatID)
     }
 
-    // MARK: - Profile values
+    // MARK: - Profile values & DSP bridge
 
     func testGainsAreAlwaysTenClampedValues() {
         var profile = EQProfile(name: "x", gainsDb: [30, -30, .nan])
@@ -227,31 +261,31 @@ final class ProfileStoreTests: XCTestCase {
     }
 
     func testToCParams() {
-        var profile = EQProfile.ap6S15
+        var profile = EQProfile.bassBoost
         profile.headroomMode = .punch
         profile.manualPreampDb = -3
         profile.safetyCeilingEnabled = false
 
         let params = profile.toCParams(bypass: true)
-        XCTAssertEqual(floats(fromCArray: params.gains_db), s15Curve)
-        XCTAssertEqual(params.bandwidth_oct, 0.5)
+        XCTAssertEqual(floats(fromCArray: params.gains_db), EQProfile.bassBoost.gainsDb)
+        XCTAssertEqual(params.bandwidth_oct, EQ_DEFAULT_BANDWIDTH_OCT)
         XCTAssertEqual(params.manual_preamp_db, -3)
         XCTAssertEqual(params.headroom_mode, EQ_HEADROOM_PUNCH)
         XCTAssertTrue(params.bypass)
         XCTAssertFalse(params.safety_ceiling_enabled)
     }
 
-    func testBandsComeFromTheCHeader() {
+    func testBandsComeFromCHeader() {
         XCTAssertEqual(EQBands.frequenciesHz, [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000])
         XCTAssertEqual(
             EQBands.labels,
             ["32Hz", "64Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz"]
         )
-        XCTAssertEqual(EQProfile.ap6S15.bands.map(\.gainDb), s15Curve)
+        XCTAssertEqual(EQProfile.vocalClarity.bands.map(\.gainDb), EQProfile.vocalClarity.gainsDb)
     }
 
     func testCurveSamplesLineUpWithFaderColumns() {
-        // 201 points over 10 columns puts column centres at indices 10, 30, … 190.
+        // 201 points over 10 columns puts column centers at indices 10, 30, … 190.
         let frequencies = ResponseCurve.frequencies(count: 201)
         for (band, frequency) in EQBands.frequenciesHz.enumerated() {
             XCTAssertEqual(frequencies[10 + band * 20], frequency, accuracy: frequency * 0.001)
@@ -259,7 +293,7 @@ final class ProfileStoreTests: XCTestCase {
         XCTAssertEqual(frequencies, frequencies.sorted())
     }
 
-    // MARK: - CRUD edge cases
+    // MARK: - CRUD & built-in protection
 
     func testCreateAndDuplicateUseUniqueNames() {
         let store = makeStore()
@@ -268,12 +302,12 @@ final class ProfileStoreTests: XCTestCase {
         XCTAssertEqual(blank.gainsDb, flatCurve)
         XCTAssertFalse(blank.isBuiltIn)
 
-        let copy = store.duplicateProfile(.ap6S15)
-        let secondCopy = store.duplicateProfile(.ap6S15)
-        XCTAssertEqual(copy.name, "AP6 · Letshuoer S15 copy")
-        XCTAssertEqual(secondCopy.name, "AP6 · Letshuoer S15 copy 2")
-        XCTAssertEqual(copy.gainsDb, s15Curve)
-        XCTAssertNotEqual(copy.id, EQProfile.ap6S15ID)
+        let copy = store.duplicateProfile(.bassBoost)
+        let secondCopy = store.duplicateProfile(.bassBoost)
+        XCTAssertEqual(copy.name, "Bass Boost copy")
+        XCTAssertEqual(secondCopy.name, "Bass Boost copy 2")
+        XCTAssertEqual(copy.gainsDb, EQProfile.bassBoost.gainsDb)
+        XCTAssertNotEqual(copy.id, EQProfile.bassBoostID)
         XCTAssertFalse(copy.isBuiltIn)
     }
 
@@ -288,62 +322,60 @@ final class ProfileStoreTests: XCTestCase {
         XCTAssertEqual(store.profile(id: profile.id)?.name, "flat 2")
         XCTAssertFalse(store.renameProfile(id: profile.id, name: " "))
         XCTAssertFalse(store.renameProfile(id: EQProfile.flatID, name: "Nope"))
+        XCTAssertFalse(store.renameProfile(id: EQProfile.warmID, name: "Nope"))
         XCTAssertFalse(store.renameProfile(id: UUID(), name: "Nope"))
     }
 
-    func testFlatIsProtected() {
+    func testBuiltInsAreProtectedFromMutationResetAndDelete() {
         let store = makeStore()
-        var flat = store.flatProfile
-        flat.gainsDb[0] = 6
-        XCTAssertFalse(store.updateProfile(flat))
-        XCTAssertFalse(store.deleteProfile(id: EQProfile.flatID))
-        XCTAssertEqual(store.flatProfile, .flat)
+        for preset in EQProfile.builtIns {
+            var edited = preset
+            edited.gainsDb[0] = 12
+            XCTAssertFalse(store.updateProfile(edited))
+            XCTAssertFalse(store.renameProfile(id: preset.id, name: "Renamed"))
+            XCTAssertFalse(store.resetProfileToFlat(id: preset.id))
+            XCTAssertFalse(store.deleteProfile(id: preset.id))
+            XCTAssertEqual(store.profile(id: preset.id), preset)
+        }
     }
 
-    func testResetKeepsIdentityAndBinding() {
+    func testResetCustomProfileKeepsIdentityAndBinding() {
         let store = makeStore()
-        var ap6 = store.profileForDevice(uid: "ap6", name: "AP6")
-        ap6.headroomMode = .manual
-        ap6.manualPreampDb = -6
-        ap6.bandwidthOct = 1
-        store.updateProfile(ap6)
+        var custom = store.createProfile(name: "Studio Monitors", from: .bassBoost)
+        custom.headroomMode = .manual
+        custom.manualPreampDb = -6
+        custom.bandwidthOct = 1
+        store.updateProfile(custom)
+        store.bindProfile(custom.id, toDeviceUID: "monitors")
 
-        XCTAssertTrue(store.resetProfileToFlat(id: ap6.id))
-        let reset = store.profileForDevice(uid: "ap6", name: "AP6")
-        XCTAssertEqual(reset.id, ap6.id)
-        XCTAssertEqual(reset.name, ap6.name)
-        XCTAssertTrue(reset.isBuiltIn)
+        XCTAssertTrue(store.resetProfileToFlat(id: custom.id))
+        let reset = store.profileForDevice(uid: "monitors", name: "Studio Monitors")
+        XCTAssertEqual(reset.id, custom.id)
+        XCTAssertEqual(reset.name, custom.name)
+        XCTAssertFalse(reset.isBuiltIn)
         XCTAssertEqual(reset.gainsDb, flatCurve)
-        XCTAssertEqual(reset.bandwidthOct, 0.5)
+        XCTAssertEqual(reset.bandwidthOct, EQBands.defaultBandwidthOct)
         XCTAssertEqual(reset.headroomMode, .clean)
         XCTAssertEqual(reset.manualPreampDb, 0)
         XCTAssertFalse(store.resetProfileToFlat(id: UUID()))
     }
 
-    func testDeleteDropsBindingsAndRedetects() {
+    func testDeleteDropsBindingsAndFallsBackToFlat() {
         let store = makeStore()
-        let dedicated = store.profileForDevice(uid: "dac", name: "USB DAC")
-        store.bindProfile(dedicated.id, toDeviceUID: "other")
+        let custom = store.createProfile(name: "USB DAC")
+        store.bindProfile(custom.id, toDeviceUID: "dac")
+        store.bindProfile(custom.id, toDeviceUID: "other")
 
-        XCTAssertTrue(store.deleteProfile(id: dedicated.id))
+        XCTAssertTrue(store.deleteProfile(id: custom.id))
         XCTAssertNil(store.deviceBindings["dac"])
         XCTAssertNil(store.deviceBindings["other"])
-        XCTAssertNotEqual(store.profileForDevice(uid: "dac", name: "USB DAC").id, dedicated.id)
-        XCTAssertFalse(store.deleteProfile(id: dedicated.id))
-    }
-
-    func testDeletedDefaultStaysDeletedUntilItsDeviceNeedsIt() {
-        let store = makeStore()
-        XCTAssertTrue(store.deleteProfile(id: EQProfile.ap6S15ID))
-        XCTAssertNil(makeStore().profile(id: EQProfile.ap6S15ID))
-
-        let restored = store.profileForDevice(uid: "ap6", name: "AP6")
-        XCTAssertEqual(restored, .ap6S15)
+        XCTAssertEqual(store.profileForDevice(uid: "dac", name: "USB DAC").id, EQProfile.flatID)
+        XCTAssertFalse(store.deleteProfile(id: custom.id))
     }
 
     func testUpdateRejectsUnknownProfile() {
         let store = makeStore()
         XCTAssertFalse(store.updateProfile(EQProfile(name: "stranger")))
-        XCTAssertEqual(store.profiles.count, 3)
+        XCTAssertEqual(store.profiles.count, EQProfile.builtIns.count)
     }
 }
