@@ -221,6 +221,25 @@ final class ProfileStoreTests: XCTestCase {
         )
     }
 
+    func testExactDeviceNameBindingIsDeterministicAndSkipsDanglingMatches() {
+        let alpha = EQProfile(id: "alpha", name: "Alpha", gainsDb: [2])
+        let beta = EQProfile(id: "beta", name: "Beta", gainsDb: [4])
+        let snapshot = ProfileResolverSnapshot(
+            profiles: EQProfile.builtIns + [alpha, beta],
+            deviceBindings: [:],
+            deviceNameBindings: [
+                "usb dac": "missing-id",
+                "USB DAC": "alpha",
+                "Usb Dac": "beta",
+            ]
+        )
+
+        // Skips dangling "missing-id" and picks lexicographically first valid key ("USB DAC" < "Usb Dac").
+        for _ in 0..<10 {
+            XCTAssertEqual(snapshot.profileForDevice(uid: "uid:x", name: "usb dac").id, "alpha")
+        }
+    }
+
     // MARK: - Live hot-reload & malformed JSON resilience
 
     func testLiveHotReloadUpdatesControllerAndIgnoresMalformedJSON() async throws {
@@ -274,6 +293,102 @@ final class ProfileStoreTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertEqual(controller.activeProfile.gainsDb[0], 2)
+
+        // 4. Agent renames active profile and binds a new profile by exact DeviceUID.
+        try writeConfig("""
+        {
+          "profiles": [
+            { "id": "agent-tune", "name": "Agent Tune Renamed", "gainsDb": [2, 1.5, 1] },
+            { "id": "uid-override", "name": "UID Override", "gainsDb": [9, 6, 3] }
+          ],
+          "deviceBindings": {
+            "uid:dac-live": "uid-override"
+          },
+          "deviceNameBindings": {
+            "USB DAC": "agent-tune"
+          }
+        }
+        """)
+
+        let deadline3 = ContinuousClock.now + .seconds(3)
+        while controller.activeProfile.id != "uid-override", ContinuousClock.now < deadline3 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(controller.activeProfile.id, "uid-override")
+        XCTAssertEqual(controller.activeProfile.gainsDb[0], 9)
+        XCTAssertEqual(controller.profileStore.profile(id: "agent-tune")?.name, "Agent Tune Renamed")
+        let resolvedParams = controller.invokeDeviceChangeCallback(
+            for: makeCDeviceInfo(uid: "uid:dac-live", name: "Reference USB DAC")
+        ).params
+        XCTAssertEqual(floats(fromCArray: resolvedParams.gains_db)[0], 9)
+
+        // 5. Agent deletes the active UID-bound profile and removes name binding: falls back cleanly to Flat.
+        try writeConfig("""
+        {
+          "profiles": [],
+          "deviceBindings": {},
+          "deviceNameBindings": {}
+        }
+        """)
+
+        let deadline4 = ContinuousClock.now + .seconds(3)
+        while controller.activeProfile.id != EQProfile.flatID, ContinuousClock.now < deadline4 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(controller.activeProfile.id, EQProfile.flatID)
+        XCTAssertEqual(controller.activeProfile.gainsDb, flatCurve)
+    }
+
+    func testLiveHotReloadFollowsSymlinkedConfigAndRecreatedDirectory() async throws {
+        let dotfilesDir = directory.appending(path: "dotfiles", directoryHint: .isDirectory)
+        let targetFile = dotfilesDir.appending(path: "profiles.json", directoryHint: .notDirectory)
+        let configDir = fileURL.deletingLastPathComponent()
+
+        try FileManager.default.createDirectory(at: dotfilesDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try Data("""
+        {
+          "profiles": [{ "id": "linked", "name": "Linked", "gainsDb": [3] }],
+          "deviceNameBindings": { "Studio DAC": "linked" }
+        }
+        """.utf8).write(to: targetFile, options: .atomic)
+        try FileManager.default.createSymbolicLink(at: fileURL, withDestinationURL: targetFile)
+
+        let controller = makeController(watchForChanges: true)
+        controller.adopt(OutputDevice(uid: "uid:studio", name: "Studio DAC", connection: .usb))
+        XCTAssertEqual(controller.activeProfile.id, "linked")
+        XCTAssertEqual(controller.activeProfile.gainsDb[0], 3)
+
+        // Atomic write in the external symlink target directory triggers hot-reload.
+        try Data("""
+        {
+          "profiles": [{ "id": "linked", "name": "Linked Updated", "gainsDb": [7] }],
+          "deviceNameBindings": { "Studio DAC": "linked" }
+        }
+        """.utf8).write(to: targetFile, options: .atomic)
+
+        let deadline1 = ContinuousClock.now + .seconds(3)
+        while controller.activeProfile.gainsDb[0] != 7, ContinuousClock.now < deadline1 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(controller.activeProfile.name, "Linked Updated")
+        XCTAssertEqual(controller.activeProfile.gainsDb[0], 7)
+
+        // Deleting and recreating the config directory reattaches the directory watcher cleanly.
+        try FileManager.default.removeItem(at: configDir)
+        try writeConfig("""
+        {
+          "profiles": [{ "id": "reborn", "name": "Reborn", "gainsDb": [4] }],
+          "deviceNameBindings": { "Studio DAC": "reborn" }
+        }
+        """)
+
+        let deadline2 = ContinuousClock.now + .seconds(3)
+        while controller.activeProfile.id != "reborn", ContinuousClock.now < deadline2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(controller.activeProfile.id, "reborn")
+        XCTAssertEqual(controller.activeProfile.gainsDb[0], 4)
     }
 
     // MARK: - Synchronous zero-transient device switch resolution

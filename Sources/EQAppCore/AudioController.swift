@@ -367,8 +367,10 @@ public final class AudioController: ObservableObject {
             engineStatus = status
         }
         if status == .running {
+            pollMetrics()
+        } else if status == .stopped {
             if !lastError.isEmpty { lastError = "" }
-        } else if !message.isEmpty, message != lastError {
+        } else if status.hasFailed, !message.isEmpty, message != lastError {
             lastError = message
         }
     }

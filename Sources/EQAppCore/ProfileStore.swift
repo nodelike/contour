@@ -64,10 +64,17 @@ public struct ProfileResolverSnapshot: Equatable, Sendable {
 
         let needle = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !needle.isEmpty {
-            if let exact = deviceNameBindings.first(where: {
-                $0.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == needle
-            }), let profile = profilesByID[exact.value] {
-                return profile
+            let exactMatch = deviceNameBindings
+                .compactMap { key, profileID -> (key: String, profile: EQProfile)? in
+                    guard key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == needle,
+                          let profile = profilesByID[profileID]
+                    else { return nil }
+                    return (key, profile)
+                }
+                .sorted { $0.key < $1.key }
+                .first
+            if let exactMatch {
+                return exactMatch.profile
             }
 
             let bestMatch = deviceNameBindings
@@ -94,59 +101,100 @@ public struct ProfileResolverSnapshot: Equatable, Sendable {
     }
 }
 
-/// Watches both a config directory (catching atomic write-renames & file creation) and the file
-/// itself (catching in-place edits), delivering notifications on a serial utility queue.
+/// Watches the config directory (catching atomic write-renames & file creation), any external
+/// symlink target directory, and the file itself (catching in-place edits), delivering events on a
+/// serial utility queue with zero leaked file descriptors.
 private final class ConfigFileWatcher: @unchecked Sendable {
+    private struct FileIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
     private let fileURL: URL
     private let queue = DispatchQueue(label: "com.nodelike.contour.config-watcher", qos: .utility)
     private let onEvent: @Sendable () -> Void
 
     private var directorySource: (any DispatchSourceFileSystemObject)?
+    private var targetDirectorySource: (any DispatchSourceFileSystemObject)?
+    private var watchedTargetDirectoryPath: String?
     private var fileSource: (any DispatchSourceFileSystemObject)?
+    private var watchedFileID: FileIdentity?
 
     init(fileURL: URL, onEvent: @escaping @Sendable () -> Void) {
         self.fileURL = fileURL
         self.onEvent = onEvent
         queue.sync {
-            self.startOnQueue()
+            let dirURL = self.fileURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            self.attachDirectorySource()
+            self.syncFileWatchers()
         }
     }
 
     deinit {
         directorySource?.cancel()
+        targetDirectorySource?.cancel()
         fileSource?.cancel()
     }
 
-    private func startOnQueue() {
-        let dirURL = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+    private func attachDirectorySource(allowRetry: Bool = false) {
+        directorySource?.cancel()
+        directorySource = nil
 
-        let dirFD = open(dirURL.path(percentEncoded: false), O_EVTONLY)
-        guard dirFD >= 0 else { return }
+        let dirPath = fileURL.deletingLastPathComponent().path(percentEncoded: false)
+        let dirFD = open(dirPath, O_EVTONLY)
+        guard dirFD >= 0 else {
+            if allowRetry {
+                queue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+                    guard let self, self.directorySource == nil else { return }
+                    self.attachDirectorySource(allowRetry: false)
+                    self.syncFileWatchers()
+                    self.onEvent()
+                }
+            }
+            return
+        }
 
         let dirSource = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: dirFD,
             eventMask: [.write, .rename, .delete, .link],
             queue: queue
         )
-        dirSource.setEventHandler { [weak self] in
-            self?.attachFileSource()
-            self?.onEvent()
+        dirSource.setEventHandler { [weak self, weak dirSource] in
+            guard let self else { return }
+            let flags = dirSource?.data ?? []
+            if flags.contains(.delete) || flags.contains(.rename) {
+                self.attachDirectorySource(allowRetry: true)
+            }
+            self.syncFileWatchers()
+            self.onEvent()
         }
         dirSource.setCancelHandler {
             close(dirFD)
         }
         dirSource.resume()
         directorySource = dirSource
-
-        attachFileSource()
     }
 
-    private func attachFileSource() {
+    private func syncFileWatchers() {
+        syncTargetDirectorySource()
+
+        let filePath = fileURL.path(percentEncoded: false)
+        guard let currentID = Self.fileIdentity(atPath: filePath) else {
+            fileSource?.cancel()
+            fileSource = nil
+            watchedFileID = nil
+            return
+        }
+        if fileSource != nil, watchedFileID == currentID {
+            return
+        }
+
         fileSource?.cancel()
         fileSource = nil
+        watchedFileID = nil
 
-        let fd = open(fileURL.path(percentEncoded: false), O_EVTONLY)
+        let fd = open(filePath, O_EVTONLY)
         guard fd >= 0 else { return }
 
         let source = DispatchSource.makeFileSystemObjectSource(
@@ -155,17 +203,87 @@ private final class ConfigFileWatcher: @unchecked Sendable {
             queue: queue
         )
         source.setEventHandler { [weak self, weak source] in
+            guard let self else { return }
             let flags = source?.data ?? []
             if flags.contains(.delete) || flags.contains(.rename) {
-                self?.attachFileSource()
+                self.watchedFileID = nil
+                self.syncFileWatchers()
             }
-            self?.onEvent()
+            self.onEvent()
         }
         source.setCancelHandler {
             close(fd)
         }
         source.resume()
         fileSource = source
+        watchedFileID = Self.fileIdentity(forDescriptor: fd) ?? currentID
+    }
+
+    /// If `profiles.json` is a symlink pointing into another directory (e.g. a dotfiles repo),
+    /// watch that target directory too so atomic renames on the target fire hot-reload.
+    private func syncTargetDirectorySource() {
+        let externalDirPath = resolvedExternalTargetDirectoryPath()
+        guard externalDirPath != watchedTargetDirectoryPath else { return }
+
+        targetDirectorySource?.cancel()
+        targetDirectorySource = nil
+        watchedTargetDirectoryPath = nil
+
+        guard let externalDirPath else { return }
+        let fd = open(externalDirPath, O_EVTONLY)
+        guard fd >= 0 else { return }
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .link],
+            queue: queue
+        )
+        source.setEventHandler { [weak self, weak source] in
+            guard let self else { return }
+            let flags = source?.data ?? []
+            if flags.contains(.delete) || flags.contains(.rename) {
+                self.watchedTargetDirectoryPath = nil
+            }
+            self.syncFileWatchers()
+            self.onEvent()
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+        source.resume()
+        targetDirectorySource = source
+        watchedTargetDirectoryPath = externalDirPath
+    }
+
+    private func resolvedExternalTargetDirectoryPath() -> String? {
+        let filePath = fileURL.path(percentEncoded: false)
+        guard let linkDestination = try? FileManager.default.destinationOfSymbolicLink(atPath: filePath) else {
+            return nil
+        }
+        let parentDir = fileURL.deletingLastPathComponent()
+        let destinationURL: URL = linkDestination.hasPrefix("/")
+            ? URL(filePath: linkDestination, directoryHint: .notDirectory)
+            : parentDir.appending(path: linkDestination, directoryHint: .notDirectory)
+        let targetDirPath = destinationURL.resolvingSymlinksInPath()
+            .deletingLastPathComponent()
+            .standardizedFileURL
+            .path(percentEncoded: false)
+        let configDirPath = parentDir.resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path(percentEncoded: false)
+        return targetDirPath == configDirPath ? nil : targetDirPath
+    }
+
+    private static func fileIdentity(atPath path: String) -> FileIdentity? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        return FileIdentity(device: info.st_dev, inode: info.st_ino)
+    }
+
+    private static func fileIdentity(forDescriptor fd: Int32) -> FileIdentity? {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return nil }
+        return FileIdentity(device: info.st_dev, inode: info.st_ino)
     }
 }
 
@@ -374,8 +492,8 @@ public final class ProfileStore: ObservableObject {
                 at: fileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            lastSyncedData = data
             try data.write(to: fileURL, options: .atomic)
+            lastSyncedData = data
             hasUnsavedChanges = false
             persistenceError = nil
         } catch {

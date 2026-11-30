@@ -244,6 +244,14 @@ private final class FaderInputNSView: NSView {
         commit(value)
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil, dragValue != nil {
+            dragValue = nil
+            onDraggingChanged(false)
+        }
+    }
+
     override func mouseUp(with event: NSEvent) {
         dragValue = nil
         onDraggingChanged(false)

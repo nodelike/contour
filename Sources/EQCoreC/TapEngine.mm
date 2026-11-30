@@ -222,7 +222,7 @@ struct Channel {
 Channel channelAt(const AudioBuffer& buffer, uint32_t channel) noexcept [[clang::nonblocking]] {
     const uint32_t stride = buffer.mNumberChannels;
     if (!buffer.mData || stride == 0 || channel >= stride) return {};
-    const uint32_t frames = buffer.mDataByteSize / (stride * static_cast<uint32_t>(sizeof(float)));
+    const uint32_t frames = (buffer.mDataByteSize / static_cast<uint32_t>(sizeof(float))) / stride;
     return {static_cast<float*>(buffer.mData) + channel, stride, frames};
 }
 
@@ -541,7 +541,9 @@ struct EqEngine {
 
         AudioDeviceIOProcID registration = nullptr;
         const OSStatus created = AudioDeviceCreateIOProcID(output, idleProc, nullptr, &registration);
-        for (int attempt = 0; attempt < 50 && process == kAudioObjectUnknown; ++attempt) {
+        for (int attempt = 0; attempt < 50 && process == kAudioObjectUnknown &&
+                              !destroyed->load(std::memory_order_acquire);
+             ++attempt) {
             usleep(10000);
             process = translateOwnProcess();
         }
@@ -615,7 +617,7 @@ struct EqEngine {
         const uint32_t hardware_input_buffers = streamShape(output, kAudioObjectPropertyScopeInput).buffers;
         size_t input_streams = 0;
         bool streams_ready = false;
-        for (int attempt = 0; attempt < 400; ++attempt) {
+        for (int attempt = 0; attempt < 400 && !destroyed->load(std::memory_order_acquire); ++attempt) {
             input_streams = getObjectList(aggregate, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput).size();
             if (input_streams > hardware_input_streams &&
                 streamShape(aggregate, kAudioObjectPropertyScopeInput).buffers > hardware_input_buffers &&
@@ -635,7 +637,11 @@ struct EqEngine {
         if (!getProp(aggregate, kAudioDevicePropertyNominalSampleRate, rate) || rate <= 0.0) {
             rate = device.sample_rate > 0.0 ? device.sample_rate : DspKernel::kDefaultSampleRate;
         }
-        built_rate = device.sample_rate > 0.0 ? device.sample_rate : rate;
+        double current_output_rate = 0.0;
+        if (!getProp(output, kAudioDevicePropertyNominalSampleRate, current_output_rate) || current_output_rate <= 0.0) {
+            current_output_rate = device.sample_rate > 0.0 ? device.sample_rate : rate;
+        }
+        built_rate = current_output_rate;
         {
             std::lock_guard<std::mutex> lock(dsp_mutex);
             dsp.reset(rate);
@@ -690,7 +696,7 @@ struct EqEngine {
 
     void updateLatency(double rate) {
         UInt32 frames = 0, device_latency = 0, safety = 0, stream_latency = 0, input_latency = 0, input_safety = 0;
-        getProp(aggregate, kAudioDevicePropertyBufferFrameSize, frames);
+        if (!getProp(aggregate, kAudioDevicePropertyBufferFrameSize, frames) || frames == 0) frames = target_frames;
         getProp(target, kAudioDevicePropertyLatency, device_latency, kAudioObjectPropertyScopeOutput);
         getProp(target, kAudioDevicePropertySafetyOffset, safety, kAudioObjectPropertyScopeOutput);
         const auto streams = getObjectList(target, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput);
@@ -854,12 +860,14 @@ struct EqEngine {
 
     // ---- listeners ---------------------------------------------------------
 
-    void installListener(AudioObjectID object, AudioObjectPropertySelector selector,
+    bool installListener(AudioObjectID object, AudioObjectPropertySelector selector,
                          AudioObjectPropertyListenerBlock __strong& slot, dispatch_block_t handler) {
-        if (slot) return;
-        slot = ^(UInt32, const AudioObjectPropertyAddress*) { handler(); };
+        if (slot) return true;
+        AudioObjectPropertyListenerBlock block = ^(UInt32, const AudioObjectPropertyAddress*) { handler(); };
         const auto addr = propAddress(selector);
-        AudioObjectAddPropertyListenerBlock(object, &addr, control, slot);
+        if (AudioObjectAddPropertyListenerBlock(object, &addr, control, block) != noErr) return false;
+        slot = block;
+        return true;
     }
 
     void removeListener(AudioObjectID object, AudioObjectPropertySelector selector,
@@ -886,11 +894,13 @@ struct EqEngine {
     }
 
     void addRateListener(AudioObjectID device) {
+        removeRateListener();
         const auto token = live;
-        rate_listener_device = device;
-        installListener(device, kAudioDevicePropertyNominalSampleRate, rate_listener, ^{
-            if (token->engine) token->engine->sampleRateChanged();
-        });
+        if (installListener(device, kAudioDevicePropertyNominalSampleRate, rate_listener, ^{
+                if (token->engine) token->engine->sampleRateChanged();
+            })) {
+            rate_listener_device = device;
+        }
     }
 
     void removeRateListener() {
@@ -995,7 +1005,7 @@ void eq_engine_destroy(EqEngine* engine) {
     @autoreleasepool {
         engine->destroyed->store(true, std::memory_order_release);
         engine->onControl(^{
-            engine->stopInternal(true);
+            engine->stopInternal(false);
             engine->live->engine = nullptr;
         });
         if (dispatch_get_specific(&EqEngine::notify_key) != engine) {

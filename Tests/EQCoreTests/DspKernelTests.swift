@@ -297,6 +297,33 @@ final class DspKernelTests: XCTestCase {
         }
     }
 
+    func testUltraHighSampleRate384kHzExtremeCombosAndStability() {
+        let sampleRate = 384000.0
+        for bandwidth: Float in [EQ_MIN_BANDWIDTH_OCT, EQ_DEFAULT_BANDWIDTH_OCT, EQ_MAX_BANDWIDTH_OCT] {
+            for band in [0, 5, 9] {
+                for gain: Float in [EQ_MIN_GAIN_DB, EQ_MAX_GAIN_DB] {
+                    var params = bare(singleBand(band, gain))
+                    params.bandwidth_oct = bandwidth
+                    let at = curve(params, sampleRate, [bandFrequencies[band], 0])
+                    XCTAssertEqual(at[0], gain, accuracy: 0.005, "band \(band) bw \(bandwidth) @ 384 kHz")
+                    XCTAssertEqual(at[1], 0, accuracy: 0.005)
+                }
+            }
+        }
+
+        // Extreme alternating +24 / -24 dB combo at 384 kHz in Clean mode stays finite and <= 0 dBFS.
+        var alternating = eq_params_default_flat()
+        setGains(&alternating, [24, -24, 24, -24, 24, -24, 24, -24, 24, -24])
+        let peakDb = cascadePeak(alternating, sampleRate)
+        let densePeak = curve(alternating, sampleRate, logSpace(10, 20000, 10000)).max()!
+        XCTAssertEqual(peakDb, densePeak, accuracy: 0.05)
+        let dsp = Dsp(sampleRate, alternating)
+        XCTAssertEqual(dsp.preampDb, -peakDb, accuracy: 1e-3)
+        let out = dsp.run(noise(count: 48000, seed: 11).map { $0 * 0.9 }, block: 256)
+        XCTAssertTrue(allFinite(out))
+        XCTAssertLessThan(peak(out), safetyLimit)
+    }
+
     func testBandwidthIsClampedAndDefaulted() {
         let freqs: [Float] = [700, 1000, 1500]
         func response(_ bandwidth: Float) -> [Float] {

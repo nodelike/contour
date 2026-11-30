@@ -55,9 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    /// Routes SIGINT/SIGTERM through AppKit so `applicationWillTerminate` always releases the process tap.
+    /// Routes termination signals through AppKit so `applicationWillTerminate` always releases the process tap.
     private func quitOnTerminationSignals() {
-        signalSources = [SIGINT, SIGTERM].map { number in
+        signalSources = [SIGINT, SIGTERM, SIGHUP].map { number in
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
             source.setEventHandler {

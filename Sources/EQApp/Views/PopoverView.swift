@@ -62,8 +62,8 @@ struct PopoverView: View {
         .tint(Theme.acc)
         .preferredColorScheme(.dark)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: overlay)
-        .onChange(of: controller.currentDevice?.uid) {
-            // Never carry a rename or delete prompt over to another output device's profile.
+        .onChange(of: controller.activeProfile.id) {
+            // Never carry a rename or delete prompt over after a device switch or external reload.
             if overlay == .renameProfile || overlay == .confirmDelete {
                 overlay = nil
             }
