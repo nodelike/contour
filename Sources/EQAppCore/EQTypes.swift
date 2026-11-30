@@ -138,6 +138,16 @@ public enum EngineStatus: Equatable, Sendable {
         }
     }
 
+    public var diagnosticName: String {
+        switch self {
+        case .stopped: "stopped"
+        case .running: "running"
+        case .noPermission: "no_permission"
+        case .recovering: "recovering"
+        case .error: "error"
+        }
+    }
+
     /// Whether the engine stopped due to an error or missing permission and may need a manual retry.
     var hasFailed: Bool {
         self == .noPermission || self == .error
@@ -193,6 +203,18 @@ public struct OutputDevice: Equatable, Sendable {
             case kAudioDeviceTransportTypeAirPlay: self = .airPlay
             case kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeAggregate: self = .virtual
             default: self = .other
+            }
+        }
+
+        public var diagnosticName: String {
+            switch self {
+            case .builtIn: "built_in"
+            case .usb: "usb"
+            case .bluetooth: "bluetooth"
+            case .display: "display"
+            case .airPlay: "airplay"
+            case .virtual: "virtual"
+            case .other: "other"
             }
         }
     }

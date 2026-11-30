@@ -1,0 +1,395 @@
+import EQCoreC
+import Foundation
+
+// MARK: - Structured Engine Events & State Snapshot
+
+/// Typed Swift view of `EqEngineEventKind`.
+public enum EngineEventKind: String, Codable, Equatable, Sendable {
+    case started
+    case stopped
+    case deviceChanged = "device_changed"
+    case rebuildScheduled = "rebuild_scheduled"
+    case rebuildCompleted = "rebuild_completed"
+    case overloadIgnored = "overload_ignored"
+    case overloadBurst = "overload_burst"
+    case silentTapRecovery = "silent_tap_recovery"
+    case silentTapExhausted = "silent_tap_exhausted"
+    case permissionWarning = "permission_warning"
+    case stallRecovery = "stall_recovery"
+    case serviceRestarted = "service_restarted"
+    case sleep
+    case wake
+    case error
+
+    public init(_ cKind: EqEngineEventKind) {
+        switch cKind {
+        case EQ_EVENT_STARTED: self = .started
+        case EQ_EVENT_STOPPED: self = .stopped
+        case EQ_EVENT_DEVICE_CHANGED: self = .deviceChanged
+        case EQ_EVENT_REBUILD_SCHEDULED: self = .rebuildScheduled
+        case EQ_EVENT_REBUILD_COMPLETED: self = .rebuildCompleted
+        case EQ_EVENT_OVERLOAD_IGNORED: self = .overloadIgnored
+        case EQ_EVENT_OVERLOAD_BURST: self = .overloadBurst
+        case EQ_EVENT_SILENT_TAP_RECOVERY: self = .silentTapRecovery
+        case EQ_EVENT_SILENT_TAP_EXHAUSTED: self = .silentTapExhausted
+        case EQ_EVENT_PERMISSION_WARNING: self = .permissionWarning
+        case EQ_EVENT_STALL_RECOVERY: self = .stallRecovery
+        case EQ_EVENT_SERVICE_RESTARTED: self = .serviceRestarted
+        case EQ_EVENT_SLEEP: self = .sleep
+        case EQ_EVENT_WAKE: self = .wake
+        default: self = .error
+        }
+    }
+}
+
+/// One append-only JSONL record persisted to `events.jsonl` and cached in `state.json`.
+public struct DiagnosticEvent: Codable, Equatable, Sendable {
+    public let timestamp: String
+    public let kind: EngineEventKind
+    public let deviceUid: String
+    public let bufferFrames: UInt32
+    public let latencyMs: Double
+    public let overloadCount: UInt64
+    public let recoveryCount: UInt64
+    public let detail: String
+
+    public init(
+        timestamp: String,
+        kind: EngineEventKind,
+        deviceUid: String,
+        bufferFrames: UInt32,
+        latencyMs: Double,
+        overloadCount: UInt64,
+        recoveryCount: UInt64,
+        detail: String
+    ) {
+        self.timestamp = timestamp
+        self.kind = kind
+        self.deviceUid = deviceUid
+        self.bufferFrames = bufferFrames
+        self.latencyMs = latencyMs.isFinite ? latencyMs : 0
+        self.overloadCount = overloadCount
+        self.recoveryCount = recoveryCount
+        self.detail = detail
+    }
+
+    public init(_ cEvent: EqEngineEvent) {
+        let date = Date(timeIntervalSince1970: Double(cEvent.timestamp_ms) / 1000.0)
+        self.init(
+            timestamp: DiagnosticsTimestamp.format(date),
+            kind: EngineEventKind(cEvent.kind),
+            deviceUid: string(fromCCharArray: cEvent.device_uid),
+            bufferFrames: cEvent.buffer_frames,
+            latencyMs: cEvent.latency_ms,
+            overloadCount: cEvent.overload_count,
+            recoveryCount: cEvent.recovery_count,
+            detail: string(fromCCharArray: cEvent.detail)
+        )
+    }
+}
+
+/// Atomically persisted live engine snapshot written to `state.json`.
+public struct DiagnosticStateSnapshot: Codable, Equatable, Sendable {
+    public struct DeviceInfo: Codable, Equatable, Sendable {
+        public let uid: String
+        public let name: String
+        public let connection: String
+        public let sampleRate: Double
+        public let isVirtual: Bool
+
+        public init(uid: String, name: String, connection: String, sampleRate: Double, isVirtual: Bool) {
+            self.uid = uid
+            self.name = name
+            self.connection = connection
+            self.sampleRate = sampleRate.isFinite ? sampleRate : 0
+            self.isVirtual = isVirtual
+        }
+    }
+
+    public struct LatencyInfo: Codable, Equatable, Sendable {
+        public let sampleRate: Double
+        public let requestedBufferFrames: Int
+        public let effectiveBufferFrames: Int
+        public let outputMs: Double
+        public let totalMs: Double
+
+        public init(
+            sampleRate: Double,
+            requestedBufferFrames: Int,
+            effectiveBufferFrames: Int,
+            outputMs: Double,
+            totalMs: Double
+        ) {
+            self.sampleRate = sampleRate.isFinite ? sampleRate : 0
+            self.requestedBufferFrames = requestedBufferFrames
+            self.effectiveBufferFrames = effectiveBufferFrames
+            self.outputMs = outputMs.isFinite ? outputMs : 0
+            self.totalMs = totalMs.isFinite ? totalMs : 0
+        }
+    }
+
+    public struct HealthInfo: Codable, Equatable, Sendable {
+        public let callbacks: UInt64
+        public let nonzeroCallbacks: UInt64
+        public let overloadCount: UInt64
+        public let recoveryCount: UInt64
+        public let silentRecoveryCount: UInt64
+        public let signalActive: Bool
+        public let inputPeakDb: Float
+        public let outputPeakDb: Float
+        public let clippingPrevented: Bool
+
+        public init(
+            callbacks: UInt64,
+            nonzeroCallbacks: UInt64,
+            overloadCount: UInt64,
+            recoveryCount: UInt64,
+            silentRecoveryCount: UInt64,
+            signalActive: Bool,
+            inputPeakDb: Float,
+            outputPeakDb: Float,
+            clippingPrevented: Bool
+        ) {
+            self.callbacks = callbacks
+            self.nonzeroCallbacks = nonzeroCallbacks
+            self.overloadCount = overloadCount
+            self.recoveryCount = recoveryCount
+            self.silentRecoveryCount = silentRecoveryCount
+            self.signalActive = signalActive
+            self.inputPeakDb = inputPeakDb.isFinite ? inputPeakDb : EngineTelemetry.silenceDb
+            self.outputPeakDb = outputPeakDb.isFinite ? outputPeakDb : EngineTelemetry.silenceDb
+            self.clippingPrevented = clippingPrevented
+        }
+    }
+
+    public struct ProfileInfo: Codable, Equatable, Sendable {
+        public let id: String
+        public let name: String
+        public let headroomMode: String
+        public let isBypassed: Bool
+        public let effectivePreampDb: Float
+
+        public init(id: String, name: String, headroomMode: String, isBypassed: Bool, effectivePreampDb: Float) {
+            self.id = id
+            self.name = name
+            self.headroomMode = headroomMode
+            self.isBypassed = isBypassed
+            self.effectivePreampDb = effectivePreampDb.isFinite ? effectivePreampDb : 0
+        }
+    }
+
+    public let pid: Int32
+    public let appVersion: String
+    public let updatedAt: String
+    public let status: String
+    public let lastError: String
+    public let device: DeviceInfo?
+    public let latency: LatencyInfo
+    public let health: HealthInfo
+    public let profile: ProfileInfo
+    public var recentEvents: [DiagnosticEvent]
+
+    public init(
+        pid: Int32,
+        appVersion: String,
+        updatedAt: String,
+        status: String,
+        lastError: String,
+        device: DeviceInfo?,
+        latency: LatencyInfo,
+        health: HealthInfo,
+        profile: ProfileInfo,
+        recentEvents: [DiagnosticEvent] = []
+    ) {
+        self.pid = pid
+        self.appVersion = appVersion
+        self.updatedAt = updatedAt
+        self.status = status
+        self.lastError = lastError
+        self.device = device
+        self.latency = latency
+        self.health = health
+        self.profile = profile
+        self.recentEvents = recentEvents
+    }
+}
+
+public enum DiagnosticsTimestamp {
+    public static func format(_ date: Date = Date()) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    public static func parse(_ string: String) -> Date? {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFrac.date(from: string) {
+            return date
+        }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: string)
+    }
+}
+
+// MARK: - Rolling Flight Recorder
+
+/// Persists `events.jsonl` (with size rotation to `events.1.jsonl`) and atomic `state.json`
+/// snapshots on a dedicated background serial queue so `@MainActor` never blocks on disk IO.
+public final class DiagnosticsRecorder: @unchecked Sendable {
+    public static let defaultMaxEventsFileBytes: UInt64 = 512 * 1024
+    public static let maxRecentEvents = 30
+    public static let logDirEnvironmentKey = "CONTOUREQ_LOG_DIR"
+
+    public let directoryURL: URL
+    public let maxEventsFileBytes: UInt64
+
+    public var stateFileURL: URL {
+        directoryURL.appendingPathComponent("state.json", isDirectory: false)
+    }
+
+    public var eventsFileURL: URL {
+        directoryURL.appendingPathComponent("events.jsonl", isDirectory: false)
+    }
+
+    public var rotatedEventsFileURL: URL {
+        directoryURL.appendingPathComponent("events.1.jsonl", isDirectory: false)
+    }
+
+    private let queue = DispatchQueue(label: "com.nodelike.contoureq.diagnostics", qos: .utility)
+    private var recentEvents: [DiagnosticEvent] = []
+    private var latestSnapshot: DiagnosticStateSnapshot?
+
+    public static func defaultLogDirectory(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let override = environment[logDirEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty
+        {
+            let expanded = (override as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/ContourEQ", isDirectory: true)
+    }
+
+    public init(
+        directoryURL: URL? = nil,
+        maxEventsFileBytes: UInt64 = DiagnosticsRecorder.defaultMaxEventsFileBytes
+    ) {
+        self.directoryURL = directoryURL ?? Self.defaultLogDirectory()
+        self.maxEventsFileBytes = max(maxEventsFileBytes, 1)
+    }
+
+    /// Appends one structured event to `events.jsonl` (rotating to `events.1.jsonl` if needed)
+    /// and updates `state.json` with the latest ring buffer of recent events.
+    public func recordEvent(_ event: DiagnosticEvent, updatedState: DiagnosticStateSnapshot? = nil) {
+        queue.async { [self] in
+            ensureDirectory()
+            appendEventLine(event)
+
+            recentEvents.append(event)
+            if recentEvents.count > Self.maxRecentEvents {
+                recentEvents.removeFirst(recentEvents.count - Self.maxRecentEvents)
+            }
+
+            if var snapshot = updatedState ?? latestSnapshot {
+                snapshot.recentEvents = recentEvents
+                latestSnapshot = snapshot
+                writeStateFile(snapshot)
+            }
+        }
+    }
+
+    /// Atomically writes `state.json`, stamping the recorder's current `recentEvents` ring buffer.
+    public func writeState(_ snapshot: DiagnosticStateSnapshot) {
+        queue.async { [self] in
+            ensureDirectory()
+            var stamped = snapshot
+            stamped.recentEvents = recentEvents
+            latestSnapshot = stamped
+            writeStateFile(stamped)
+        }
+    }
+
+    /// Waits until all queued diagnostic writes have completed on disk.
+    public func flush() {
+        queue.sync {}
+    }
+
+    // MARK: - Read helpers (used by CLI --diagnose and tests)
+
+    public static func readState(from directory: URL = defaultLogDirectory()) -> DiagnosticStateSnapshot? {
+        let url = directory.appendingPathComponent("state.json", isDirectory: false)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(DiagnosticStateSnapshot.self, from: data)
+    }
+
+    public static func readRecentEvents(
+        limit: Int = maxRecentEvents,
+        from directory: URL = defaultLogDirectory()
+    ) -> [DiagnosticEvent] {
+        guard limit > 0 else { return [] }
+        let rotatedURL = directory.appendingPathComponent("events.1.jsonl", isDirectory: false)
+        let currentURL = directory.appendingPathComponent("events.jsonl", isDirectory: false)
+
+        let decoder = JSONDecoder()
+        func parseFile(_ url: URL) -> [DiagnosticEvent] {
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+            return text.split(whereSeparator: \.isNewline).compactMap { line in
+                guard let data = line.data(using: .utf8) else { return nil }
+                return try? decoder.decode(DiagnosticEvent.self, from: data)
+            }
+        }
+
+        let current = parseFile(currentURL)
+        if current.count >= limit {
+            return Array(current.suffix(limit))
+        }
+        let rotated = parseFile(rotatedURL)
+        let combined = rotated + current
+        return Array(combined.suffix(limit))
+    }
+
+    // MARK: - Private IO (always on `queue`)
+
+    private func ensureDirectory() {
+        try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+    }
+
+    private func appendEventLine(_ event: DiagnosticEvent) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard var data = try? encoder.encode(event) else { return }
+        data.append(0x0A) // newline
+
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: eventsFileURL.path),
+           let existingSize = attrs[.size] as? UInt64,
+           existingSize > 0,
+           existingSize + UInt64(data.count) > maxEventsFileBytes
+        {
+            try? fm.removeItem(at: rotatedEventsFileURL)
+            try? fm.moveItem(at: eventsFileURL, to: rotatedEventsFileURL)
+        }
+
+        if fm.fileExists(atPath: eventsFileURL.path) {
+            if let handle = try? FileHandle(forWritingTo: eventsFileURL) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            }
+        } else {
+            try? data.write(to: eventsFileURL, options: .atomic)
+        }
+    }
+
+    private func writeStateFile(_ snapshot: DiagnosticStateSnapshot) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(snapshot) else { return }
+        try? data.write(to: stateFileURL, options: .atomic)
+    }
+}

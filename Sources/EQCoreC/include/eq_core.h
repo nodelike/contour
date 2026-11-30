@@ -18,6 +18,14 @@ extern "C" {
 #define EQ_MIN_MANUAL_PREAMP_DB (-30.0f)
 #define EQ_MAX_MANUAL_PREAMP_DB (12.0f)
 #define EQ_WIRELESS_MIN_BUFFER_FRAMES 512
+#define EQ_OVERLOAD_BURST_THRESHOLD 3
+#define EQ_OVERLOAD_BURST_WINDOW_MS 2000
+#define EQ_REBUILD_SETTLE_MS 250
+#define EQ_SILENT_RECOVERY_SETTLE_MS 500
+#define EQ_SILENT_RECOVERY_MAX_ATTEMPTS 2
+#define EQ_SILENT_RECOVERY_TICKS 2
+#define EQ_SILENT_PERMISSION_TICKS 3
+#define EQ_RECENT_SIGNAL_WINDOW_MS 5000
 
 static const float EQ_BAND_FREQUENCIES[EQ_NUM_BANDS] = {
     32.0f, 64.0f, 125.0f, 250.0f, 500.0f,
@@ -69,11 +77,45 @@ typedef struct EqMetrics {
     float band_levels_dbfs[EQ_NUM_BANDS];
     uint64_t recovery_count;
     uint64_t callbacks_processed;
+    uint64_t nonzero_callbacks;
+    uint64_t overload_count;
+    uint64_t silent_recovery_count;
+    bool signal_active;
     bool clipping_prevented;
     char active_device_uid[256];
     char active_device_name[256];
     char last_error[256];
 } EqMetrics;
+
+typedef enum EqEngineEventKind {
+    EQ_EVENT_STARTED = 0,
+    EQ_EVENT_STOPPED = 1,
+    EQ_EVENT_DEVICE_CHANGED = 2,
+    EQ_EVENT_REBUILD_SCHEDULED = 3,
+    EQ_EVENT_REBUILD_COMPLETED = 4,
+    EQ_EVENT_OVERLOAD_IGNORED = 5,
+    EQ_EVENT_OVERLOAD_BURST = 6,
+    EQ_EVENT_SILENT_TAP_RECOVERY = 7,
+    EQ_EVENT_SILENT_TAP_EXHAUSTED = 8,
+    EQ_EVENT_PERMISSION_WARNING = 9,
+    EQ_EVENT_STALL_RECOVERY = 10,
+    EQ_EVENT_SERVICE_RESTARTED = 11,
+    EQ_EVENT_SLEEP = 12,
+    EQ_EVENT_WAKE = 13,
+    EQ_EVENT_ERROR = 14
+} EqEngineEventKind;
+
+typedef struct EqEngineEvent {
+    int64_t timestamp_ms;
+    EqEngineEventKind kind;
+    EqEngineStatus status;
+    uint32_t buffer_frames;
+    double latency_ms;
+    uint64_t overload_count;
+    uint64_t recovery_count;
+    char device_uid[256];
+    char detail[256];
+} EqEngineEvent;
 
 typedef struct EqDsp EqDsp;
 typedef struct EqEngine EqEngine;
@@ -88,6 +130,7 @@ typedef bool (*EqDeviceChangeCallback)(
     void* ctx
 );
 typedef void (*EqStatusChangeCallback)(EqEngineStatus status, const char* message, void* ctx);
+typedef void (*EqEngineEventCallback)(const EqEngineEvent* event, void* ctx);
 
 // Preset parameter helpers
 EqParams eq_params_default_flat(void);
@@ -135,6 +178,7 @@ void eq_engine_set_band_metering(EqEngine* engine, bool enabled);
 void eq_engine_get_metrics(const EqEngine* engine, EqMetrics* out_metrics);
 void eq_engine_set_device_change_callback(EqEngine* engine, EqDeviceChangeCallback cb, void* ctx);
 void eq_engine_set_status_change_callback(EqEngine* engine, EqStatusChangeCallback cb, void* ctx);
+void eq_engine_set_event_callback(EqEngine* engine, EqEngineEventCallback cb, void* ctx);
 size_t eq_engine_list_output_devices(EqDeviceInfo* out_devices, size_t max_devices);
 bool eq_engine_get_default_output_device(EqDeviceInfo* out_device);
 
@@ -162,6 +206,27 @@ typedef struct EqOverloadBackoff {
     bool has_recovered;
 } EqOverloadBackoff;
 
+typedef struct EqOverloadBurst {
+    int64_t timestamps_ms[EQ_OVERLOAD_BURST_THRESHOLD];
+    uint32_t count;
+} EqOverloadBurst;
+
+typedef enum EqSilentTapAction {
+    EQ_SILENT_ACTION_NONE = 0,
+    EQ_SILENT_ACTION_RECOVER = 1,
+    EQ_SILENT_ACTION_WARN_PERMISSION = 2,
+    EQ_SILENT_ACTION_EXHAUSTED = 3
+} EqSilentTapAction;
+
+typedef struct EqSilentTapPolicy {
+    bool ever_had_signal;
+    bool expect_signal;
+    bool permission_warned;
+    bool exhaustion_reported;
+    uint32_t silent_ticks;
+    uint32_t recovery_attempts;
+} EqSilentTapPolicy;
+
 bool eq_transport_is_wireless(uint32_t transport_type);
 uint32_t eq_engine_effective_buffer_frames(
     uint32_t target_frames,
@@ -173,6 +238,29 @@ EqLatencyEstimate eq_engine_compute_latency(const EqLatencyInput* input);
 void eq_overload_backoff_reset(EqOverloadBackoff* state);
 int64_t eq_overload_backoff_next_delay_ms(EqOverloadBackoff* state, int64_t now_ms);
 void eq_overload_backoff_record_recovery(EqOverloadBackoff* state, int64_t now_ms);
+void eq_overload_burst_reset(EqOverloadBurst* state);
+bool eq_overload_burst_record(EqOverloadBurst* state, int64_t now_ms);
+void eq_silent_tap_reset_all(EqSilentTapPolicy* state);
+void eq_silent_tap_on_start(EqSilentTapPolicy* state);
+void eq_silent_tap_on_session_live(EqSilentTapPolicy* state);
+void eq_silent_tap_reset_attempts(EqSilentTapPolicy* state);
+void eq_silent_tap_prepare_rebuild(
+    EqSilentTapPolicy* state,
+    bool had_recent_signal,
+    bool preserve_expect_signal
+);
+bool eq_tap_has_recent_signal(
+    uint64_t callbacks,
+    uint64_t session_nonzero_callbacks,
+    uint64_t last_signal_callback,
+    double sample_rate,
+    uint32_t buffer_frames
+);
+EqSilentTapAction eq_silent_tap_evaluate(
+    EqSilentTapPolicy* state,
+    bool session_has_signal,
+    bool other_process_playing
+);
 
 #ifdef __cplusplus
 }

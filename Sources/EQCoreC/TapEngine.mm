@@ -18,6 +18,7 @@
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
 #import <Foundation/Foundation.h>
+#import <os/log.h>
 
 #include <algorithm>
 #include <atomic>
@@ -53,14 +54,33 @@ constexpr int64_t kWakeDelayMs = 750;
 constexpr int64_t kWatchdogPeriodMs = 2000;
 constexpr int kStallTicks = 2;
 constexpr int kMaxBackoffTicks = 32;
-constexpr int kSilentTapTicks = 3;
 constexpr auto kPeakCacheWindow = std::chrono::milliseconds(25);
 NSString* const kAggregateUIDPrefix = @"com.nodelike.contoureq.agg.";
+
+os_log_t engineLog() {
+    static os_log_t log = os_log_create("com.nodelike.contoureq", "engine");
+    return log;
+}
 
 int64_t monotonicNowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+int64_t unixNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string transportFourCC(uint32_t transport) {
+    char fourcc[5] = {static_cast<char>(transport >> 24), static_cast<char>(transport >> 16),
+                      static_cast<char>(transport >> 8), static_cast<char>(transport), 0};
+    if (std::all_of(fourcc, fourcc + 4, [](char c) { return c >= 32 && c < 127; })) {
+        return std::string(fourcc);
+    }
+    return "unknown";
 }
 
 // ---------------------------------------------------------------------------
@@ -212,7 +232,8 @@ bool otherProcessPlaysTo(AudioObjectID device) {
 struct IOContext {
     DspKernel* dsp = nullptr;
     std::atomic<uint64_t> callbacks{0};
-    std::atomic<bool> signal_seen{false};
+    std::atomic<uint64_t> nonzero_callbacks{0};
+    std::atomic<uint64_t> last_signal_callback{0};
     uint32_t tap_buffer = 0;  // index of the first tap AudioBuffer in inInputData
     float scratch_in_l[kScratchFrames];
     float scratch_in_r[kScratchFrames];
@@ -264,7 +285,7 @@ bool hasSignal(const Channel& ch, uint32_t frames) noexcept [[clang::nonblocking
 OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* input, const AudioTimeStamp*,
                 AudioBufferList* output, const AudioTimeStamp*, void* client) noexcept [[clang::nonblocking]] {
     auto* context = static_cast<IOContext*>(client);
-    context->callbacks.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t cb = context->callbacks.fetch_add(1, std::memory_order_relaxed) + 1;
     if (!output) return noErr;
 
     // Silence everything first: unmatched extra channels and any early return stay clean.
@@ -289,11 +310,8 @@ OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* inp
     if (out_r.data && out_r.frames < frames) frames = out_r.frames;
     if (frames == 0) return noErr;
 
-    bool seen = context->signal_seen.load(std::memory_order_relaxed);
-    if (!seen && (hasSignal(in_l, frames) || (in_r.data != in_l.data && hasSignal(in_r, frames)))) {
-        context->signal_seen.store(true, std::memory_order_relaxed);
-        seen = true;
-    }
+    bool callback_has_signal =
+        hasSignal(in_l, frames) || (in_r.data != in_l.data && hasSignal(in_r, frames));
 
     const bool in_interleaved = in_l.stride == 2 && in_r.data == in_l.data + 1;
     const bool out_interleaved = out_l.stride == 2 && out_r.data == out_l.data + 1;
@@ -339,14 +357,18 @@ OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* inp
         if (dst.frames < copy_frames) copy_frames = dst.frames;
         if (copy_frames == 0) continue;
 
-        if (!seen && hasSignal(src, copy_frames)) {
-            context->signal_seen.store(true, std::memory_order_relaxed);
-            seen = true;
+        if (!callback_has_signal && hasSignal(src, copy_frames)) {
+            callback_has_signal = true;
         }
         for (uint32_t i = 0; i < copy_frames; ++i) {
             const float sample = src.data[i * src.stride];
             dst.data[i * dst.stride] = __builtin_isfinite(sample) ? sample : 0.0f;
         }
+    }
+
+    if (callback_has_signal) {
+        context->nonzero_callbacks.fetch_add(1, std::memory_order_relaxed);
+        context->last_signal_callback.store(cb, std::memory_order_relaxed);
     }
     return noErr;
 }
@@ -359,7 +381,6 @@ OSStatus idleProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList*, 
 
 // Engine lifecycle. Every state except Idle means the client wants audio running.
 enum class Phase { Idle, Live, Pending, Failed, Blocked, Asleep };
-enum class TapSignal { Waiting, Active, SilentWarned };
 
 struct BuildResult {
     Phase phase;
@@ -452,12 +473,15 @@ struct EqEngine {
     uint64_t alive_generation = 0;
     bool overload_pending = false;
     EqOverloadBackoff overload_backoff{};
+    EqOverloadBurst overload_burst{};
+    EqSilentTapPolicy silent_policy{};
+    int64_t last_teardown_ms = 0;
+    std::atomic<uint64_t> session_start_nonzero_atomic{0};
 
     struct Health {
         uint64_t callbacks = 0;
+        uint64_t session_start_nonzero = 0;
         int stalled_ticks = 0;
-        int silent_ticks = 0;
-        TapSignal signal = TapSignal::Waiting;
     } health;
 
     struct Backoff {
@@ -470,6 +494,8 @@ struct EqEngine {
     void* device_context = nullptr;
     EqStatusChangeCallback status_callback = nullptr;
     void* status_context = nullptr;
+    EqEngineEventCallback event_callback = nullptr;
+    void* event_context = nullptr;
 
     static inline char control_key = 0;
     static inline char notify_key = 0;
@@ -543,11 +569,38 @@ struct EqEngine {
         });
     }
 
+    void emitEvent(EqEngineEventKind kind, const std::string& detail) {
+        if (!event_callback) return;
+        EqEngineEvent event{};
+        event.timestamp_ms = unixNowMs();
+        event.kind = kind;
+        withMetrics([&](const EqMetrics& m) {
+            event.status = m.status;
+            event.buffer_frames = m.buffer_frames ? m.buffer_frames : effective_frames;
+            event.latency_ms = m.estimated_total_latency_ms;
+            event.overload_count = m.overload_count;
+            event.recovery_count = m.recovery_count;
+            std::memcpy(event.device_uid, m.active_device_uid, sizeof(event.device_uid));
+        });
+        if (event.device_uid[0] == '\0' && target_uid) {
+            copyString(target_uid, event.device_uid, sizeof(event.device_uid));
+        }
+        std::snprintf(event.detail, sizeof(event.detail), "%s", detail.c_str());
+
+        const EqEngineEventCallback callback = event_callback;
+        void* context = event_context;
+        const auto cancelled = destroyed;
+        dispatch_async(notify, ^{
+            if (!cancelled->load(std::memory_order_acquire)) callback(&event, context);
+        });
+    }
+
     // Synchronously notifies client of a new default output UID and lets it supply the device's
     // EQ parameters before DSP reset and AudioDeviceStart, preventing any wrong-EQ transient.
     void resolveDeviceChange(const EqDeviceInfo& device, NSString* output_uid) {
         if (notified_uid && [notified_uid isEqualToString:output_uid]) return;
         notified_uid = output_uid;
+        emitEvent(EQ_EVENT_DEVICE_CHANGED, std::string(device.name) + " (" + transportFourCC(device.transport_type) + ")");
         if (!device_callback || destroyed->load(std::memory_order_acquire)) return;
 
         EqParams resolved{};
@@ -685,7 +738,9 @@ struct EqEngine {
         }
 
         io.tap_buffer = hardware_input_buffers;
-        io.signal_seen.store(false, std::memory_order_relaxed);
+        const uint64_t session_start_cb = io.callbacks.load(std::memory_order_relaxed);
+        const uint64_t session_start_nz = io.nonzero_callbacks.load(std::memory_order_relaxed);
+        session_start_nonzero_atomic.store(session_start_nz, std::memory_order_relaxed);
 
         status = AudioDeviceCreateIOProcID(aggregate, ioProc, &io, &proc);
         if (status != noErr || !proc) {
@@ -704,7 +759,22 @@ struct EqEngine {
         if (status != noErr) return osFailure("Starting the aggregate device", status);
 
         updateLatency(rate);
-        health = {.callbacks = io.callbacks.load(std::memory_order_relaxed)};
+        health = {.callbacks = session_start_cb, .session_start_nonzero = session_start_nz, .stalled_ticks = 0};
+
+        uint32_t actual_frames = effective_frames;
+        double total_latency_ms = 0.0;
+        withMetrics([&](const EqMetrics& m) {
+            actual_frames = m.buffer_frames;
+            total_latency_ms = m.estimated_total_latency_ms;
+        });
+        const std::string transport = transportFourCC(device.transport_type);
+        os_log_info(
+            engineLog(),
+            "Tap live: device=%{public}s uid=%{public}s transport=%{public}s rate=%{public}.0f "
+            "buffer(req=%{public}u eff=%{public}u actual=%{public}u) tap=%{public}u agg=%{public}u "
+            "total_latency=%{public}.2fms",
+            device.name, device.uid, transport.c_str(), rate, target_frames, effective_frames, actual_frames,
+            static_cast<unsigned int>(tap), static_cast<unsigned int>(aggregate), total_latency_ms);
         return {Phase::Live, EQ_STATUS_RUNNING, std::string("Running on ") + device.name};
     }
 
@@ -737,7 +807,9 @@ struct EqEngine {
         const auto addr = propAddress(kAudioDevicePropertyIOProcStreamUsage, kAudioObjectPropertyScopeInput);
         const OSStatus status =
             AudioObjectSetPropertyData(aggregate, &addr, 0, nullptr, static_cast<UInt32>(size), usage);
-        if (status != noErr) NSLog(@"ContourEQ: could not disable hardware input streams: %d", static_cast<int>(status));
+        if (status != noErr) {
+            os_log_error(engineLog(), "Could not disable hardware input streams: %{public}d", static_cast<int>(status));
+        }
     }
 
     void updateLatency(double rate) {
@@ -786,8 +858,15 @@ struct EqEngine {
         });
     }
 
+    bool hasActiveAudio() const {
+        return proc != nullptr || aggregate != kAudioObjectUnknown || tap != kAudioObjectUnknown;
+    }
+
     // Idempotent. Order matters: stop IO (unmutes other processes), then destroy outward.
     void teardownAudio() {
+        const bool had_audio = hasActiveAudio();
+        const AudioObjectID old_tap = tap;
+        const AudioObjectID old_aggregate = aggregate;
         ++rate_generation;
         ++overload_generation;
         ++alive_generation;
@@ -813,33 +892,108 @@ struct EqEngine {
         effective_frames = target_frames;
         tap_stream_index = 0;
         built_rate = 0.0;
+        if (had_audio) {
+            last_teardown_ms = monotonicNowMs();
+            os_log_info(engineLog(), "Tap torn down: tap=%{public}u agg=%{public}u",
+                        static_cast<unsigned int>(old_tap), static_cast<unsigned int>(old_aggregate));
+        }
     }
 
     // ---- lifecycle ---------------------------------------------------------
 
-    void buildAndPublish() {
+    void buildAndPublish(bool is_rebuild = false, const std::string& reason = "") {
         teardownAudio();
         const BuildResult result = buildAudio();
         if (result.phase != Phase::Live) teardownAudio();
         phase = result.phase;
-        if (phase == Phase::Live) backoff.retry_limit = 1;
+        if (phase == Phase::Live) {
+            backoff.retry_limit = 1;
+            eq_silent_tap_on_session_live(&silent_policy);
+        }
         backoff.retry_ticks = 0;
         setStatus(result.status, result.message);
+        if (phase == Phase::Live) {
+            const std::string detail =
+                is_rebuild && !reason.empty() ? (result.message + " (" + reason + ")") : result.message;
+            emitEvent(is_rebuild ? EQ_EVENT_REBUILD_COMPLETED : EQ_EVENT_STARTED, detail);
+        } else {
+            os_log_error(engineLog(), "Tap build failed (%{public}s): %{public}s",
+                         reason.empty() ? "build" : reason.c_str(), result.message.c_str());
+            emitEvent(EQ_EVENT_ERROR, result.message);
+        }
     }
 
-    void rebuild(const std::string& reason) {
+    void rebuild(const std::string& reason, int64_t settle_ms = EQ_REBUILD_SETTLE_MS,
+                 bool preserve_expect_signal = false) {
         if (phase == Phase::Idle || phase == Phase::Asleep) return;
         ++rebuild_generation;
+        const bool had_audio = hasActiveAudio();
+        if (had_audio) {
+            const uint64_t cb = io.callbacks.load(std::memory_order_relaxed);
+            const uint64_t nz = io.nonzero_callbacks.load(std::memory_order_relaxed);
+            const uint64_t session_nz = nz >= health.session_start_nonzero ? (nz - health.session_start_nonzero) : 0;
+            if (session_nz > 0) silent_policy.ever_had_signal = true;
+            const uint64_t last_sig = io.last_signal_callback.load(std::memory_order_relaxed);
+            const uint32_t frames = effective_frames ? effective_frames : target_frames;
+            const bool had_recent = eq_tap_has_recent_signal(cb, session_nz, last_sig, built_rate, frames);
+            eq_silent_tap_prepare_rebuild(&silent_policy, had_recent, preserve_expect_signal);
+
+            teardownAudio();
+            phase = Phase::Pending;
+            setStatus(EQ_STATUS_RECOVERING, reason);
+
+            const int64_t delay_ms = settle_ms > 0 ? settle_ms : EQ_REBUILD_SETTLE_MS;
+            os_log_info(engineLog(),
+                        "Rebuild scheduled (%{public}s): settle=%{public}lldms had_recent_signal=%{public}d "
+                        "preserve_expect=%{public}d",
+                        reason.c_str(), static_cast<long long>(delay_ms), had_recent ? 1 : 0,
+                        preserve_expect_signal ? 1 : 0);
+            emitEvent(EQ_EVENT_REBUILD_SCHEDULED, reason + " (settle " + std::to_string(delay_ms) + " ms)");
+
+            const std::string why = reason;
+            scheduleAfter(delay_ms, rebuild_generation, ^(EqEngine* engine) {
+                if (engine->phase == Phase::Idle || engine->phase == Phase::Asleep) return;
+                engine->buildAndPublish(true, why);
+            });
+            return;
+        }
+
+        if (preserve_expect_signal) {
+            eq_silent_tap_prepare_rebuild(&silent_policy, false, true);
+        }
+
+        if (last_teardown_ms > 0 && settle_ms > 0) {
+            const int64_t elapsed = monotonicNowMs() - last_teardown_ms;
+            if (elapsed >= 0 && elapsed < settle_ms) {
+                const int64_t remaining = settle_ms - elapsed;
+                phase = Phase::Pending;
+                setStatus(EQ_STATUS_RECOVERING, reason);
+                os_log_info(engineLog(), "Rebuild deferred (%{public}s): remaining_settle=%{public}lldms",
+                            reason.c_str(), static_cast<long long>(remaining));
+                emitEvent(EQ_EVENT_REBUILD_SCHEDULED, reason + " (settle " + std::to_string(remaining) + " ms)");
+                const std::string why = reason;
+                scheduleAfter(remaining, rebuild_generation, ^(EqEngine* engine) {
+                    if (engine->phase == Phase::Idle || engine->phase == Phase::Asleep) return;
+                    engine->buildAndPublish(true, why);
+                });
+                return;
+            }
+        }
+
         setStatus(EQ_STATUS_RECOVERING, reason);
-        buildAndPublish();
+        buildAndPublish(true, reason);
     }
 
     void scheduleRebuild(int64_t delay_ms, const std::string& reason) {
         phase = Phase::Pending;
         setStatus(EQ_STATUS_RECOVERING, reason);
+        os_log_info(engineLog(), "Rebuild scheduled (%{public}s): delay=%{public}lldms", reason.c_str(),
+                    static_cast<long long>(delay_ms));
+        emitEvent(EQ_EVENT_REBUILD_SCHEDULED, reason + " (delay " + std::to_string(delay_ms) + " ms)");
         const std::string why = reason;
         scheduleAfter(delay_ms, rebuild_generation, ^(EqEngine* engine) {
-            engine->rebuild(why);
+            if (engine->phase == Phase::Idle || engine->phase == Phase::Asleep) return;
+            engine->buildAndPublish(true, why);
         });
     }
 
@@ -852,6 +1006,10 @@ struct EqEngine {
             if (same && engine->phase == Phase::Live) return;
             engine->backoff.retry_limit = 1;
             eq_overload_backoff_reset(&engine->overload_backoff);
+            eq_overload_burst_reset(&engine->overload_burst);
+            eq_silent_tap_reset_attempts(&engine->silent_policy);
+            os_log_info(engineLog(), "Default output device changed: new_uid=%{public}s",
+                        uid ? uid.UTF8String : "unknown");
             engine->rebuild("Default output device changed");
         });
     }
@@ -862,6 +1020,8 @@ struct EqEngine {
             double rate = 0.0;
             if (getProp(engine->target, kAudioDevicePropertyNominalSampleRate, rate) &&
                 std::abs(rate - engine->built_rate) > 0.5) {
+                os_log_info(engineLog(), "Output sample rate changed: %{public}.0f -> %{public}.0f",
+                            engine->built_rate, rate);
                 engine->rebuild("Output sample rate changed");
             }
         });
@@ -878,26 +1038,70 @@ struct EqEngine {
             if (getProp(engine->target, kAudioDevicePropertyDeviceIsAlive, still_alive) && still_alive != 0) return;
             engine->backoff.retry_limit = 1;
             eq_overload_backoff_reset(&engine->overload_backoff);
+            eq_overload_burst_reset(&engine->overload_burst);
+            eq_silent_tap_reset_attempts(&engine->silent_policy);
             engine->withMetrics([](EqMetrics& m) { ++m.recovery_count; });
+            os_log(engineLog(), "Output device disconnected: uid=%{public}s",
+                   engine->target_uid ? engine->target_uid.UTF8String : "unknown");
             engine->rebuild("Output device disconnected");
         });
     }
 
-    void processorOverloaded() {
+    void processorOverloaded(uint64_t merged_count) {
         if (phase != Phase::Live) return;
         if (overload_session->load(std::memory_order_acquire) != audio_session) return;
-        if (overload_pending) return;
+
+        const uint64_t events = merged_count > 0 ? merged_count : 1;
+        uint64_t total_overloads = 0;
+        withMetrics([&](EqMetrics& m) {
+            m.overload_count += events;
+            total_overloads = m.overload_count;
+        });
+
+        const int64_t now_ms = monotonicNowMs();
+        const uint64_t burst_steps = std::min<uint64_t>(events, EQ_OVERLOAD_BURST_THRESHOLD);
+        bool burst_triggered = false;
+        for (uint64_t i = 0; i < burst_steps; ++i) {
+            if (eq_overload_burst_record(&overload_burst, now_ms)) {
+                burst_triggered = true;
+            }
+        }
+
+        const char* uid_cstr = target_uid ? target_uid.UTF8String : "unknown";
+        if (!burst_triggered) {
+            os_log_info(engineLog(),
+                        "HAL overload blip ignored on %{public}s (window=%{public}u/%{public}u, total=%{public}llu)",
+                        uid_cstr, overload_burst.count, static_cast<unsigned int>(EQ_OVERLOAD_BURST_THRESHOLD),
+                        static_cast<unsigned long long>(total_overloads));
+            emitEvent(EQ_EVENT_OVERLOAD_IGNORED,
+                      "Overload blip ignored (" + std::to_string(overload_burst.count) + "/" +
+                          std::to_string(EQ_OVERLOAD_BURST_THRESHOLD) + " in " +
+                          std::to_string(EQ_OVERLOAD_BURST_WINDOW_MS) + " ms window)");
+            return;
+        }
+
+        if (overload_pending) {
+            os_log(engineLog(),
+                   "HAL overload burst on %{public}s while recovery already pending (total=%{public}llu)",
+                   uid_cstr, static_cast<unsigned long long>(total_overloads));
+            emitEvent(EQ_EVENT_OVERLOAD_BURST, "Overload burst while recovery already pending");
+            return;
+        }
 
         overload_pending = true;
-        const int64_t delay_ms = eq_overload_backoff_next_delay_ms(&overload_backoff, monotonicNowMs());
-        NSLog(@"ContourEQ: HAL processor overload on %@; scheduling recovery in %lld ms",
-              target_uid ?: @"unknown", static_cast<long long>(delay_ms));
+        const int64_t delay_ms = eq_overload_backoff_next_delay_ms(&overload_backoff, now_ms);
+        os_log_error(engineLog(),
+                     "HAL overload burst on %{public}s (total=%{public}llu); scheduling recovery in %{public}lldms",
+                     uid_cstr, static_cast<unsigned long long>(total_overloads), static_cast<long long>(delay_ms));
+        emitEvent(EQ_EVENT_OVERLOAD_BURST,
+                  "Overload burst detected; recovery scheduled in " + std::to_string(delay_ms) + " ms");
+
         scheduleAfter(delay_ms, overload_generation, ^(EqEngine* engine) {
             engine->overload_pending = false;
             if (engine->phase != Phase::Live) return;
             eq_overload_backoff_record_recovery(&engine->overload_backoff, monotonicNowMs());
             engine->withMetrics([](EqMetrics& m) { ++m.recovery_count; });
-            engine->rebuild("Audio IO overload");
+            engine->rebuild("Audio IO overload burst", EQ_REBUILD_SETTLE_MS);
         });
     }
 
@@ -913,24 +1117,31 @@ struct EqEngine {
     // A restarted coreaudiod has forgotten every object and listener we had.
     void serviceRestarted() {
         if (phase == Phase::Idle) return;
+        os_log_error(engineLog(), "Core Audio service restarted; tearing down and rescheduling");
         removeSystemListeners();
         teardownAudio();
         addSystemListeners();
         withMetrics([](EqMetrics& m) { ++m.recovery_count; });
+        emitEvent(EQ_EVENT_SERVICE_RESTARTED, "Core Audio service restarted");
         if (phase != Phase::Asleep) scheduleRebuild(kServiceRestartDelayMs, "Core Audio service restarted");
     }
 
     void willSleep() {
         if (phase == Phase::Idle) return;
+        os_log_info(engineLog(), "System going to sleep; releasing tap");
         phase = Phase::Asleep;
         ++rebuild_generation;
         teardownAudio();
         setStatus(EQ_STATUS_RECOVERING, "System going to sleep");
+        emitEvent(EQ_EVENT_SLEEP, "System going to sleep");
     }
 
     void didWake() {
         if (phase != Phase::Asleep) return;
+        os_log_info(engineLog(), "System woke from sleep; scheduling tap rebuild");
         backoff.retry_limit = 1;
+        eq_overload_burst_reset(&overload_burst);
+        emitEvent(EQ_EVENT_WAKE, "System woke from sleep");
         scheduleRebuild(kWakeDelayMs, "System woke from sleep");
     }
 
@@ -938,7 +1149,7 @@ struct EqEngine {
         if (phase == Phase::Failed) {
             if (++backoff.retry_ticks < backoff.retry_limit) return;
             backoff.retry_limit = std::min(backoff.retry_limit * 2, kMaxBackoffTicks);
-            buildAndPublish();
+            buildAndPublish(true, "Watchdog retry");
             return;
         }
         if (phase != Phase::Live) return;
@@ -962,26 +1173,64 @@ struct EqEngine {
 
         backoff.stall_limit = std::min(backoff.stall_limit * 2, kMaxBackoffTicks);
         withMetrics([](EqMetrics& m) { ++m.recovery_count; });
+        os_log_error(engineLog(), "Audio callbacks stalled while output active; rebuilding tap");
+        emitEvent(EQ_EVENT_STALL_RECOVERY, "Audio callbacks stalled");
         rebuild("Audio callbacks stalled");
     }
 
-    // Without the System Audio Recording grant the tap can run and deliver only zeros.
+    // Detects both post-rebuild wedged silent taps (bounded auto-recovery) and missing
+    // System Audio Recording grants (permission warning only when signal has never been seen).
     void checkForSilentTap(bool playing) {
-        if (io.signal_seen.load(std::memory_order_relaxed)) {
-            if (health.signal == TapSignal::SilentWarned) {
-                withMetrics([](EqMetrics& m) { m.last_error[0] = '\0'; });
-                emitStatus(EQ_STATUS_RUNNING, "Tap signal active");
+        const bool was_warned = silent_policy.permission_warned;
+        const uint64_t nz = io.nonzero_callbacks.load(std::memory_order_relaxed);
+        const bool session_has_signal = nz > health.session_start_nonzero;
+        const EqSilentTapAction action = eq_silent_tap_evaluate(&silent_policy, session_has_signal, playing);
+
+        if (session_has_signal && was_warned) {
+            withMetrics([](EqMetrics& m) { m.last_error[0] = '\0'; });
+            emitStatus(EQ_STATUS_RUNNING, "Tap signal active");
+            os_log_info(engineLog(), "Tap signal active; cleared permission warning");
+        }
+
+        switch (action) {
+            case EQ_SILENT_ACTION_NONE:
+                return;
+            case EQ_SILENT_ACTION_RECOVER: {
+                withMetrics([](EqMetrics& m) {
+                    ++m.recovery_count;
+                    ++m.silent_recovery_count;
+                });
+                const std::string detail = "Post-rebuild silent tap detected; recovery attempt " +
+                                           std::to_string(silent_policy.recovery_attempts) + "/" +
+                                           std::to_string(EQ_SILENT_RECOVERY_MAX_ATTEMPTS);
+                os_log_error(engineLog(), "%{public}s on %{public}s", detail.c_str(),
+                             target_uid ? target_uid.UTF8String : "unknown");
+                emitEvent(EQ_EVENT_SILENT_TAP_RECOVERY, detail);
+                rebuild(detail, EQ_SILENT_RECOVERY_SETTLE_MS, true);
+                return;
+            }
+            case EQ_SILENT_ACTION_EXHAUSTED: {
+                const std::string detail =
+                    "Silent tap recovery exhausted after " + std::to_string(EQ_SILENT_RECOVERY_MAX_ATTEMPTS) +
+                    " attempts; halting automatic retries";
+                os_log_error(engineLog(), "%{public}s on %{public}s", detail.c_str(),
+                             target_uid ? target_uid.UTF8String : "unknown");
+                emitEvent(EQ_EVENT_SILENT_TAP_EXHAUSTED, detail);
+                return;
+            }
+            case EQ_SILENT_ACTION_WARN_PERMISSION: {
+                const char* warning =
+                    "Tap is delivering only silence while audio plays; check the System Audio Recording permission";
+                os_log_error(engineLog(), "%{public}s", warning);
+                withMetrics([&](EqMetrics& m) { std::snprintf(m.last_error, sizeof(m.last_error), "%s", warning); });
+                emitStatus(EQ_STATUS_RUNNING, warning);
+                emitEvent(EQ_EVENT_PERMISSION_WARNING, warning);
+                return;
             }
             health.signal = TapSignal::Active;
             health.silent_ticks = 0;
             return;
         }
-        if (!playing || health.signal == TapSignal::SilentWarned || ++health.silent_ticks < kSilentTapTicks) return;
-        health.signal = TapSignal::SilentWarned;
-        const char* warning =
-            "Tap is delivering only silence while audio plays; check the System Audio Recording permission";
-        withMetrics([&](EqMetrics& m) { std::snprintf(m.last_error, sizeof(m.last_error), "%s", warning); });
-        emitStatus(EQ_STATUS_RUNNING, warning);
     }
 
     // ---- listeners ---------------------------------------------------------
@@ -1094,11 +1343,13 @@ struct EqEngine {
     void startOverloadSource() {
         if (overload_source) return;
         overload_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, control);
+        dispatch_source_t source = overload_source;
         const auto token = live;
         dispatch_source_set_event_handler(overload_source, ^{
             if (token->engine) {
+                const uint64_t merged = static_cast<uint64_t>(dispatch_source_get_data(source));
                 @autoreleasepool {
-                    token->engine->processorOverloaded();
+                    token->engine->processorOverloaded(merged);
                 }
             }
         });
@@ -1169,11 +1420,14 @@ struct EqEngine {
         stopInternal(false);
         target_frames = frames ? frames : kDefaultBufferFrames;
         effective_frames = target_frames;
+        last_teardown_ms = 0;
+        eq_silent_tap_on_start(&silent_policy);
+        os_log_info(engineLog(), "Engine starting: requested_buffer=%{public}u", target_frames);
         startOverloadSource();
         addSystemListeners();
         addPowerObservers();
         startWatchdog();
-        buildAndPublish();
+        buildAndPublish(false, "Initial start");
         return phase == Phase::Live;
     }
 
@@ -1186,6 +1440,8 @@ struct EqEngine {
         ++alive_generation;
         overload_pending = false;
         eq_overload_backoff_reset(&overload_backoff);
+        eq_overload_burst_reset(&overload_burst);
+        last_teardown_ms = 0;
         notified_uid = nil;
         backoff = {};
         stopWatchdog();
@@ -1196,7 +1452,11 @@ struct EqEngine {
         if (!emit_stopped) return;
         EqEngineStatus previous = EQ_STATUS_STOPPED;
         withMetrics([&](EqMetrics& m) { previous = m.status; });
-        if (previous != EQ_STATUS_STOPPED) setStatus(EQ_STATUS_STOPPED, "Stopped");
+        if (previous != EQ_STATUS_STOPPED) {
+            os_log_info(engineLog(), "Engine stopped");
+            setStatus(EQ_STATUS_STOPPED, "Stopped");
+            emitEvent(EQ_EVENT_STOPPED, "Stopped");
+        }
     }
 };
 
@@ -1271,7 +1531,16 @@ void eq_engine_get_metrics(const EqEngine* engine, EqMetrics* out_metrics) {
         std::lock_guard<std::mutex> lock(engine->metrics_mutex);
         *out_metrics = engine->snapshot;
     }
-    out_metrics->callbacks_processed = engine->io.callbacks.load(std::memory_order_relaxed);
+    const uint64_t cb = engine->io.callbacks.load(std::memory_order_relaxed);
+    const uint64_t nz = engine->io.nonzero_callbacks.load(std::memory_order_relaxed);
+    const uint64_t last_sig = engine->io.last_signal_callback.load(std::memory_order_relaxed);
+    const uint64_t session_start_nz = engine->session_start_nonzero_atomic.load(std::memory_order_relaxed);
+    const uint64_t session_nz = nz >= session_start_nz ? (nz - session_start_nz) : 0;
+    out_metrics->callbacks_processed = cb;
+    out_metrics->nonzero_callbacks = nz;
+    out_metrics->signal_active =
+        (out_metrics->status == EQ_STATUS_RUNNING) &&
+        eq_tap_has_recent_signal(cb, session_nz, last_sig, out_metrics->sample_rate, out_metrics->buffer_frames);
 
     std::lock_guard<std::mutex> lock(engine->dsp_mutex);
     const auto now = std::chrono::steady_clock::now();
@@ -1306,6 +1575,15 @@ void eq_engine_set_status_change_callback(EqEngine* engine, EqStatusChangeCallba
         if (!engine->live->engine) return;
         engine->status_callback = cb;
         engine->status_context = ctx;
+    });
+}
+
+void eq_engine_set_event_callback(EqEngine* engine, EqEngineEventCallback cb, void* ctx) {
+    if (!engine) return;
+    engine->onControl(^{
+        if (!engine->live->engine) return;
+        engine->event_callback = cb;
+        engine->event_context = ctx;
     });
 }
 
@@ -1416,6 +1694,137 @@ void eq_overload_backoff_record_recovery(EqOverloadBackoff* state, int64_t now_m
     if (state->consecutive_count < kMaxConsecutive) {
         ++state->consecutive_count;
     }
+}
+
+void eq_overload_burst_reset(EqOverloadBurst* state) {
+    if (!state) return;
+    std::memset(state, 0, sizeof(*state));
+}
+
+bool eq_overload_burst_record(EqOverloadBurst* state, int64_t now_ms) {
+    if (!state) return false;
+    uint32_t kept = 0;
+    const uint32_t existing = std::min<uint32_t>(state->count, EQ_OVERLOAD_BURST_THRESHOLD);
+    for (uint32_t i = 0; i < existing; ++i) {
+        const int64_t ts = state->timestamps_ms[i];
+        if (now_ms >= ts && (now_ms - ts) <= EQ_OVERLOAD_BURST_WINDOW_MS) {
+            state->timestamps_ms[kept++] = ts;
+        }
+    }
+    if (kept >= EQ_OVERLOAD_BURST_THRESHOLD) {
+        // Defensive: shift so we can still record now_ms cleanly.
+        for (uint32_t i = 1; i < EQ_OVERLOAD_BURST_THRESHOLD; ++i) {
+            state->timestamps_ms[i - 1] = state->timestamps_ms[i];
+        }
+        kept = EQ_OVERLOAD_BURST_THRESHOLD - 1;
+    }
+    state->timestamps_ms[kept++] = now_ms;
+    if (kept >= EQ_OVERLOAD_BURST_THRESHOLD) {
+        state->count = 0;
+        return true;
+    }
+    state->count = kept;
+    return false;
+}
+
+void eq_silent_tap_reset_all(EqSilentTapPolicy* state) {
+    if (!state) return;
+    std::memset(state, 0, sizeof(*state));
+}
+
+void eq_silent_tap_on_start(EqSilentTapPolicy* state) {
+    if (!state) return;
+    state->expect_signal = false;
+    state->permission_warned = false;
+    state->exhaustion_reported = false;
+    state->silent_ticks = 0;
+    state->recovery_attempts = 0;
+}
+
+void eq_silent_tap_on_session_live(EqSilentTapPolicy* state) {
+    if (!state) return;
+    state->silent_ticks = 0;
+    state->permission_warned = false;
+    state->exhaustion_reported = false;
+}
+
+void eq_silent_tap_reset_attempts(EqSilentTapPolicy* state) {
+    if (!state) return;
+    state->recovery_attempts = 0;
+    state->exhaustion_reported = false;
+}
+
+void eq_silent_tap_prepare_rebuild(EqSilentTapPolicy* state, bool had_recent_signal, bool preserve_expect_signal) {
+    if (!state) return;
+    state->silent_ticks = 0;
+    if (preserve_expect_signal) {
+        state->expect_signal = state->expect_signal || had_recent_signal;
+    } else {
+        state->expect_signal = had_recent_signal;
+        if (!had_recent_signal) {
+            state->exhaustion_reported = false;
+        }
+    }
+}
+
+bool eq_tap_has_recent_signal(
+    uint64_t callbacks,
+    uint64_t session_nonzero_callbacks,
+    uint64_t last_signal_callback,
+    double sample_rate,
+    uint32_t buffer_frames
+) {
+    if (session_nonzero_callbacks == 0) return false;
+    if (last_signal_callback >= callbacks) return true;
+    uint64_t window_callbacks = 500;
+    if (std::isfinite(sample_rate) && sample_rate > 0.0 && buffer_frames > 0) {
+        const double callbacks_per_sec = sample_rate / static_cast<double>(buffer_frames);
+        const double raw_window = callbacks_per_sec * (static_cast<double>(EQ_RECENT_SIGNAL_WINDOW_MS) / 1000.0);
+        window_callbacks = static_cast<uint64_t>(std::max(1.0, std::ceil(raw_window)));
+    }
+    return (callbacks - last_signal_callback) <= window_callbacks;
+}
+
+EqSilentTapAction eq_silent_tap_evaluate(
+    EqSilentTapPolicy* state,
+    bool session_has_signal,
+    bool other_process_playing
+) {
+    if (!state) return EQ_SILENT_ACTION_NONE;
+    if (session_has_signal) {
+        state->ever_had_signal = true;
+        state->expect_signal = false;
+        state->permission_warned = false;
+        state->exhaustion_reported = false;
+        state->silent_ticks = 0;
+        state->recovery_attempts = 0;
+        return EQ_SILENT_ACTION_NONE;
+    }
+    if (!other_process_playing) {
+        state->silent_ticks = 0;
+        return EQ_SILENT_ACTION_NONE;
+    }
+    ++state->silent_ticks;
+    if (state->expect_signal) {
+        if (state->recovery_attempts < EQ_SILENT_RECOVERY_MAX_ATTEMPTS) {
+            if (state->silent_ticks >= EQ_SILENT_RECOVERY_TICKS) {
+                ++state->recovery_attempts;
+                state->silent_ticks = 0;
+                return EQ_SILENT_ACTION_RECOVER;
+            }
+            return EQ_SILENT_ACTION_NONE;
+        }
+        if (!state->exhaustion_reported && state->silent_ticks >= EQ_SILENT_RECOVERY_TICKS) {
+            state->exhaustion_reported = true;
+            return EQ_SILENT_ACTION_EXHAUSTED;
+        }
+        return EQ_SILENT_ACTION_NONE;
+    }
+    if (!state->ever_had_signal && !state->permission_warned && state->silent_ticks >= EQ_SILENT_PERMISSION_TICKS) {
+        state->permission_warned = true;
+        return EQ_SILENT_ACTION_WARN_PERMISSION;
+    }
+    return EQ_SILENT_ACTION_NONE;
 }
 
 }  // extern "C"

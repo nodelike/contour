@@ -152,6 +152,21 @@ private let engineStatusDidChange: @convention(c) (
     }
 }
 
+private let engineEventDidOccur: @convention(c) (
+    UnsafePointer<EqEngineEvent>?,
+    UnsafeMutableRawPointer?
+) -> Void = { eventPointer, opaque in
+    guard let opaque, let eventPointer else { return }
+    let context = Unmanaged<EngineCallbackContext>.fromOpaque(opaque).takeUnretainedValue()
+    let event = DiagnosticEvent(eventPointer.pointee)
+
+    DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+            context.controller?.engineDidEmitEvent(event)
+        }
+    }
+}
+
 // MARK: - AudioController
 
 /// Bridges the C audio engine (`EqEngine`), `ProfileStore`, and the SwiftUI interface.
@@ -166,9 +181,11 @@ public final class AudioController: ObservableObject {
 
     private static let visiblePollInterval: TimeInterval = 1.0 / 30.0
     private static let hiddenPollInterval: TimeInterval = 1.0
+    private static let diagnosticsHeartbeatInterval: TimeInterval = 15.0
 
     public let profileStore: ProfileStore
     public let telemetry = TelemetryModel()
+    public let diagnostics: DiagnosticsRecorder
 
     @Published public private(set) var activeProfile: EQProfile
     @Published public private(set) var currentDevice: OutputDevice?
@@ -193,6 +210,7 @@ public final class AudioController: ObservableObject {
             defaults.set(bufferFrames.rawValue, forKey: DefaultsKey.bufferFrames)
             if let engine {
                 eq_engine_set_buffer_frames(engine, UInt32(bufferFrames.rawValue))
+                persistDiagnosticState()
             }
         }
     }
@@ -202,14 +220,20 @@ public final class AudioController: ObservableObject {
     private var engine: OpaquePointer?
     private var callbackContext: Unmanaged<EngineCallbackContext>?
     private var pollTimer: Timer?
+    private var diagnosticsHeartbeatTimer: Timer?
     private var curveSampleRate: Double = 48_000
     private var storeObservation: AnyCancellable?
     private var reloadObservation: AnyCancellable?
 
-    public init(profileStore: ProfileStore? = nil, defaults: UserDefaults = .standard) {
+    public init(
+        profileStore: ProfileStore? = nil,
+        defaults: UserDefaults = .standard,
+        diagnostics: DiagnosticsRecorder = DiagnosticsRecorder()
+    ) {
         let store = profileStore ?? ProfileStore()
         self.profileStore = store
         self.defaults = defaults
+        self.diagnostics = diagnostics
 
         let initialBuffer = BufferFrames(rawValue: defaults.integer(forKey: DefaultsKey.bufferFrames)) ?? .default
         let initialBypass = defaults.bool(forKey: DefaultsKey.bypass)
@@ -265,6 +289,7 @@ public final class AudioController: ObservableObject {
         callbackContext = retained
         eq_engine_set_device_change_callback(created, engineDeviceDidChange, retained.toOpaque())
         eq_engine_set_status_change_callback(created, engineStatusDidChange, retained.toOpaque())
+        eq_engine_set_event_callback(created, engineEventDidOccur, retained.toOpaque())
         eq_engine_set_band_metering(created, isPopoverVisible)
 
         // Push initial parameters before starting IO so the first buffer is already equalised.
@@ -272,16 +297,21 @@ public final class AudioController: ObservableObject {
         applyActiveProfile()
         startEngine()
         schedulePolling()
+        scheduleDiagnosticsHeartbeat()
+        persistDiagnosticState()
     }
 
     /// Stops and destroys the engine and flushes pending profile edits. Safe to call twice.
     public func shutdown() {
         pollTimer?.invalidate()
         pollTimer = nil
+        diagnosticsHeartbeatTimer?.invalidate()
+        diagnosticsHeartbeatTimer = nil
 
         if let engine {
             eq_engine_set_device_change_callback(engine, nil, nil)
             eq_engine_set_status_change_callback(engine, nil, nil)
+            eq_engine_set_event_callback(engine, nil, nil)
             eq_engine_stop(engine)
             eq_engine_destroy(engine)
             self.engine = nil
@@ -290,6 +320,8 @@ public final class AudioController: ObservableObject {
         callbackContext = nil
 
         engineStatus = .stopped
+        persistDiagnosticState()
+        diagnostics.flush()
         profileStore.flush()
     }
 
@@ -394,6 +426,101 @@ public final class AudioController: ObservableObject {
         } else if status.hasFailed, !message.isEmpty, message != lastError {
             lastError = message
         }
+    }
+
+    fileprivate func engineDidEmitEvent(_ event: DiagnosticEvent) {
+        let snapshot = makeDiagnosticSnapshot()
+        diagnostics.recordEvent(event, updatedState: snapshot)
+    }
+
+    private func scheduleDiagnosticsHeartbeat() {
+        diagnosticsHeartbeatTimer?.invalidate()
+        let timer = Timer(timeInterval: Self.diagnosticsHeartbeatInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.persistDiagnosticState()
+            }
+        }
+        timer.tolerance = 2.0
+        RunLoop.main.add(timer, forMode: .common)
+        diagnosticsHeartbeatTimer = timer
+    }
+
+    private func persistDiagnosticState() {
+        diagnostics.writeState(makeDiagnosticSnapshot())
+    }
+
+    private func makeDiagnosticSnapshot() -> DiagnosticStateSnapshot {
+        var metrics = EqMetrics()
+        if let engine {
+            eq_engine_get_metrics(engine, &metrics)
+        } else {
+            metrics.status = EQ_STATUS_STOPPED
+            metrics.input_peak_dbfs = EngineTelemetry.silenceDb
+            metrics.output_peak_dbfs = EngineTelemetry.silenceDb
+        }
+
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+            ?? "dev"
+
+        let deviceSnapshot: DiagnosticStateSnapshot.DeviceInfo?
+        if let device = currentDevice {
+            deviceSnapshot = .init(
+                uid: device.uid,
+                name: device.name,
+                connection: device.connection.diagnosticName,
+                sampleRate: metrics.sample_rate > 0 ? metrics.sample_rate : device.sampleRate,
+                isVirtual: device.isVirtual
+            )
+        } else {
+            let uid = string(fromCCharArray: metrics.active_device_uid)
+            let name = string(fromCCharArray: metrics.active_device_name)
+            deviceSnapshot = uid.isEmpty ? nil : .init(
+                uid: uid,
+                name: name.isEmpty ? uid : name,
+                connection: "other",
+                sampleRate: metrics.sample_rate,
+                isVirtual: false
+            )
+        }
+
+        let effectiveStatus = engine != nil ? EngineStatus(metrics.status) : engineStatus
+        let metricError = string(fromCCharArray: metrics.last_error)
+        let resolvedError = !metricError.isEmpty ? metricError : lastError
+
+        return DiagnosticStateSnapshot(
+            pid: ProcessInfo.processInfo.processIdentifier,
+            appVersion: version,
+            updatedAt: DiagnosticsTimestamp.format(),
+            status: effectiveStatus.diagnosticName,
+            lastError: resolvedError,
+            device: deviceSnapshot,
+            latency: .init(
+                sampleRate: metrics.sample_rate,
+                requestedBufferFrames: bufferFrames.rawValue,
+                effectiveBufferFrames: Int(metrics.buffer_frames),
+                outputMs: metrics.output_latency_ms,
+                totalMs: metrics.estimated_total_latency_ms
+            ),
+            health: .init(
+                callbacks: metrics.callbacks_processed,
+                nonzeroCallbacks: metrics.nonzero_callbacks,
+                overloadCount: metrics.overload_count,
+                recoveryCount: metrics.recovery_count,
+                silentRecoveryCount: metrics.silent_recovery_count,
+                signalActive: metrics.signal_active,
+                inputPeakDb: metrics.input_peak_dbfs,
+                outputPeakDb: metrics.output_peak_dbfs,
+                clippingPrevented: metrics.clipping_prevented
+            ),
+            profile: .init(
+                id: activeProfile.id,
+                name: activeProfile.name,
+                headroomMode: activeProfile.headroomMode.rawValue,
+                isBypassed: isBypassed,
+                effectivePreampDb: metrics.effective_preamp_db
+            )
+        )
     }
 
     private func handleExternalProfileReload() {
@@ -554,6 +681,9 @@ public final class AudioController: ObservableObject {
             eq_engine_set_params(engine, &params)
         }
         refreshResponseCurve()
+        if engine != nil {
+            persistDiagnosticState()
+        }
     }
 
     private func refreshResponseCurve() {

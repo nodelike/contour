@@ -12,7 +12,10 @@ private let usage = """
     Usage: contoureq-cli [options]
 
       --list-devices                List output devices and exit
-      --json                        Output device list as JSON (with --list-devices)
+      --diagnose                    Run read-only health diagnostics and exit
+      --window <duration>           Unified Log lookback for --diagnose (default: 10m)
+      --tail <count>                Recent flight-recorder events for --diagnose (default: 30)
+      --json                        Output as JSON (with --list-devices or --diagnose)
       --preset \(presetNames)
                                     EQ preset (default: flat)
       --buffer \(bufferNames)       IO buffer size in frames (default: 64)
@@ -25,6 +28,9 @@ private let usage = """
 
 private struct Options {
     var listDevices = false
+    var diagnose = false
+    var window = "10m"
+    var tail = 30
     var json = false
     var preset: EQProfile = .flat
     var buffer: BufferFrames = .default
@@ -59,6 +65,20 @@ private func parseOptions(_ arguments: [String]) -> Options {
         switch argument {
         case "--list-devices":
             options.listDevices = true
+        case "--diagnose":
+            options.diagnose = true
+        case "--window":
+            let text = value(for: argument).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard text.range(of: #"^[1-9][0-9]*[smhd]$"#, options: .regularExpression) != nil else {
+                fail("window must look like 30s, 10m, 2h, or 1d, not '\(text)'")
+            }
+            options.window = text
+        case "--tail":
+            let text = value(for: argument)
+            guard let count = Int(text), count > 0 else {
+                fail("tail must be a positive integer, not '\(text)'")
+            }
+            options.tail = count
         case "--json":
             options.json = true
         case "--preset":
@@ -92,8 +112,11 @@ private func parseOptions(_ arguments: [String]) -> Options {
             fail("unknown option '\(argument)'\n\n\(usage)")
         }
     }
-    if options.json && !options.listDevices {
-        fail("--json is only valid with --list-devices")
+    if options.listDevices && options.diagnose {
+        fail("--list-devices and --diagnose cannot be combined")
+    }
+    if options.json && !options.listDevices && !options.diagnose {
+        fail("--json is only valid with --list-devices or --diagnose")
     }
     return options
 }
@@ -264,6 +287,11 @@ setvbuf(stdout, nil, _IOLBF, 0)
 
 if options.listDevices {
     listDevices(asJSON: options.json)
+    exit(0)
+}
+
+if options.diagnose {
+    DiagnosticRunner.run(window: options.window, tail: options.tail, asJSON: options.json)
     exit(0)
 }
 

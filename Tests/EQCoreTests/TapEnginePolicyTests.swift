@@ -186,4 +186,190 @@ final class TapEnginePolicyTests: XCTestCase {
         XCTAssertEqual(zeroEst.output_latency_ms, 0)
         XCTAssertEqual(zeroEst.estimated_total_latency_ms, 0)
     }
+
+    // MARK: - Burst-threshold overload detection (2026-12-01 02:36:57 regression)
+
+    func testSingleBenignOverloadDoesNotTriggerRebuild() {
+        XCTAssertEqual(EQ_OVERLOAD_BURST_THRESHOLD, 3)
+        XCTAssertEqual(EQ_OVERLOAD_BURST_WINDOW_MS, 2000)
+        XCTAssertEqual(EQ_REBUILD_SETTLE_MS, 250)
+        XCTAssertEqual(EQ_SILENT_RECOVERY_SETTLE_MS, 500)
+        XCTAssertEqual(EQ_SILENT_RECOVERY_MAX_ATTEMPTS, 2)
+
+        // Reproduces 2026-12-01 02:36:57.151: a single benign Bluetooth volume-ramp
+        // overload blip (lateness=8, safety_violation_sample_gap=0) MUST NOT rebuild.
+        var burst = EqOverloadBurst()
+        eq_overload_burst_reset(&burst)
+
+        XCTAssertFalse(eq_overload_burst_record(&burst, 10_000))
+        XCTAssertEqual(burst.count, 1)
+
+        // A second isolated blip still does not tear down a healthy tap.
+        XCTAssertFalse(eq_overload_burst_record(&burst, 10_500))
+        XCTAssertEqual(burst.count, 2)
+    }
+
+    func testThreeOverloadsWithinTwoSecondsTriggerBurstAndResetWindow() {
+        var burst = EqOverloadBurst()
+        eq_overload_burst_reset(&burst)
+
+        XCTAssertFalse(eq_overload_burst_record(&burst, 10_000))
+        XCTAssertFalse(eq_overload_burst_record(&burst, 11_000))
+        // Third event exactly at the 2000 ms boundary triggers the burst and resets the window.
+        XCTAssertTrue(eq_overload_burst_record(&burst, 12_000))
+        XCTAssertEqual(burst.count, 0)
+
+        // A subsequent single event starts a fresh window and does not immediately re-trigger.
+        XCTAssertFalse(eq_overload_burst_record(&burst, 12_100))
+        XCTAssertEqual(burst.count, 1)
+    }
+
+    func testOverloadsSpacedBeyondTwoSecondsNeverTriggerBurst() {
+        var burst = EqOverloadBurst()
+        eq_overload_burst_reset(&burst)
+
+        // Three blips spaced 2001 ms apart fall outside the 2000 ms burst window.
+        XCTAssertFalse(eq_overload_burst_record(&burst, 10_000))
+        XCTAssertFalse(eq_overload_burst_record(&burst, 12_001))
+        XCTAssertFalse(eq_overload_burst_record(&burst, 14_002))
+        XCTAssertEqual(burst.count, 1)
+
+        // Two close blips followed by a third after the first expires still only has 2 in window.
+        eq_overload_burst_reset(&burst)
+        XCTAssertFalse(eq_overload_burst_record(&burst, 20_000))
+        XCTAssertFalse(eq_overload_burst_record(&burst, 21_500))
+        XCTAssertFalse(eq_overload_burst_record(&burst, 22_001))
+        XCTAssertEqual(burst.count, 2)
+        // A fourth event within 2000 ms of 21_500 now completes 3-in-window.
+        XCTAssertTrue(eq_overload_burst_record(&burst, 23_400))
+    }
+
+    // MARK: - Post-rebuild silent-tap recovery & idle browser safety
+
+    func testRecentSignalWindowMatchesSampleRateAndBufferSize() {
+        // 44.1 kHz @ 512 frames -> ~86.13 callbacks/s -> 5s window is ceil(430.66) = 431 callbacks.
+        XCTAssertTrue(eq_tap_has_recent_signal(1_000, 100, 1_000, 44_100, 512))
+        XCTAssertTrue(eq_tap_has_recent_signal(1_431, 100, 1_000, 44_100, 512))
+        XCTAssertFalse(eq_tap_has_recent_signal(1_432, 100, 1_000, 44_100, 512))
+        // Zero non-zero callbacks in the session is never recent signal.
+        XCTAssertFalse(eq_tap_has_recent_signal(1_000, 0, 1_000, 44_100, 512))
+        // Relaxed-atomic skew where last_signal_callback > callbacks counts as active.
+        XCTAssertTrue(eq_tap_has_recent_signal(1_000, 1, 1_001, 44_100, 512))
+    }
+
+    func testPostRebuildWedgedSilentTapRecoversBoundedAndStopsAfterMaxAttempts() {
+        // Reproduces 2026-12-01 02:36:57: Spotify was actively playing before rebuild,
+        // then the new tap muted Spotify and delivered pure silence forever.
+        var policy = EqSilentTapPolicy()
+        eq_silent_tap_reset_all(&policy)
+
+        // Prior session had active audio -> latches ever_had_signal = true.
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, true, true), EQ_SILENT_ACTION_NONE)
+        XCTAssertTrue(policy.ever_had_signal)
+
+        // Rebuild starts while outgoing session had recent non-zero signal.
+        eq_silent_tap_prepare_rebuild(&policy, true, false)
+        eq_silent_tap_on_session_live(&policy)
+        XCTAssertTrue(policy.expect_signal)
+
+        // Attempt 1: 2 watchdog ticks (4s) of silence while Spotify plays triggers recovery.
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_NONE)
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_RECOVER)
+        XCTAssertEqual(policy.recovery_attempts, 1)
+
+        // Silent recovery rebuild preserves expect_signal even though the wedged session was silent.
+        eq_silent_tap_prepare_rebuild(&policy, false, true)
+        eq_silent_tap_on_session_live(&policy)
+        XCTAssertTrue(policy.expect_signal)
+
+        // Attempt 2: 2 more watchdog ticks triggers the second (final) recovery attempt.
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_NONE)
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_RECOVER)
+        XCTAssertEqual(policy.recovery_attempts, 2)
+
+        // After attempt 2 rebuild, still silent: reports exhaustion once and NEVER loops rebuilds
+        // and NEVER falsely emits the System Audio Recording permission warning.
+        eq_silent_tap_prepare_rebuild(&policy, false, true)
+        eq_silent_tap_on_session_live(&policy)
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_NONE)
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_EXHAUSTED)
+        for _ in 0..<10 {
+            XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_NONE)
+        }
+        XCTAssertEqual(policy.recovery_attempts, UInt32(EQ_SILENT_RECOVERY_MAX_ATTEMPTS))
+        XCTAssertFalse(policy.permission_warned)
+    }
+
+    func testSilentOutgoingSessionWithIdleBrowserNeverLoopsRebuilds() {
+        // User paused Spotify; Zen browser keeps an open silent output stream (runOut=1).
+        var policy = EqSilentTapPolicy()
+        eq_silent_tap_reset_all(&policy)
+
+        // Audio played earlier in the process lifetime.
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, true, true), EQ_SILENT_ACTION_NONE)
+        XCTAssertTrue(policy.ever_had_signal)
+
+        // Rebuild happens while audio was paused (had_recent_signal = false).
+        eq_silent_tap_prepare_rebuild(&policy, false, false)
+        eq_silent_tap_on_session_live(&policy)
+        XCTAssertFalse(policy.expect_signal)
+
+        // Even with Zen holding runOut=1 for many ticks, never rebuild and never warn permission.
+        for _ in 0..<10 {
+            XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_NONE)
+        }
+        XCTAssertEqual(policy.recovery_attempts, 0)
+        XCTAssertFalse(policy.permission_warned)
+    }
+
+    func testSilentRecoveryAttemptsResetWhenSignalResumesOrDeviceChanges() {
+        var policy = EqSilentTapPolicy()
+        eq_silent_tap_reset_all(&policy)
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, true, true), EQ_SILENT_ACTION_NONE)
+
+        // Trigger 1 silent recovery attempt.
+        eq_silent_tap_prepare_rebuild(&policy, true, false)
+        eq_silent_tap_on_session_live(&policy)
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_NONE)
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_RECOVER)
+        XCTAssertEqual(policy.recovery_attempts, 1)
+
+        // Non-zero signal resumes -> resets recovery_attempts and expect_signal cleanly.
+        eq_silent_tap_prepare_rebuild(&policy, false, true)
+        eq_silent_tap_on_session_live(&policy)
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, true, true), EQ_SILENT_ACTION_NONE)
+        XCTAssertEqual(policy.recovery_attempts, 0)
+        XCTAssertFalse(policy.expect_signal)
+
+        // Exhaust attempts, then simulate user device change / start -> resets attempts.
+        eq_silent_tap_prepare_rebuild(&policy, true, false)
+        _ = eq_silent_tap_evaluate(&policy, false, true)
+        _ = eq_silent_tap_evaluate(&policy, false, true)
+        XCTAssertEqual(policy.recovery_attempts, 1)
+        eq_silent_tap_reset_attempts(&policy)
+        XCTAssertEqual(policy.recovery_attempts, 0)
+    }
+
+    func testPermissionWarningOnlyEmittedWhenEverHadSignalIsFalse() {
+        var policy = EqSilentTapPolicy()
+        eq_silent_tap_reset_all(&policy)
+        eq_silent_tap_on_start(&policy)
+
+        // Fresh launch, never seen signal: emits permission warning on tick 3 (once).
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_NONE)
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_NONE)
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_WARN_PERMISSION)
+        XCTAssertTrue(policy.permission_warned)
+        // Does not spam on subsequent ticks.
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_NONE)
+
+        // Once signal is seen, permission warning will never fire again in this process lifetime.
+        XCTAssertEqual(eq_silent_tap_evaluate(&policy, true, true), EQ_SILENT_ACTION_NONE)
+        XCTAssertTrue(policy.ever_had_signal)
+        eq_silent_tap_on_start(&policy)
+        for _ in 0..<6 {
+            XCTAssertEqual(eq_silent_tap_evaluate(&policy, false, true), EQ_SILENT_ACTION_NONE)
+        }
+        XCTAssertFalse(policy.permission_warned)
+    }
 }
