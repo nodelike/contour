@@ -1,4 +1,8 @@
-# ContourEQ
+<p align="center">
+  <img src="brand/icon-512.png" width="128" height="128" alt="ContourEQ icon" />
+</p>
+
+<h1 align="center">ContourEQ</h1>
 
 An ultra-low-latency, driverless 10-band system-wide equalizer for macOS — built with a **C++20 real-time DSP + Core Audio Process Tap** core and a lightweight **SwiftUI** menu-bar UI.
 
