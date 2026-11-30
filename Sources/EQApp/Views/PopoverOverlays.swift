@@ -2,12 +2,23 @@ import AppKit
 import EQAppCore
 import SwiftUI
 
-/// Inline panels rendered inside the popover so sheets and alerts never dismiss the transient popover.
+/// Layers rendered inside the popover so sheets, alerts, and menus never dismiss the transient popover.
 enum PopoverOverlay: Equatable {
-    case settings
-    case newProfile
-    case renameProfile
-    case confirmDelete
+    /// Dropdown anchored under the top bar's profile trigger, over the live popover.
+    case profilePicker
+    /// Centered panel over the dimmed, disabled popover.
+    case panel(Panel)
+
+    enum Panel: Equatable {
+        case settings
+        case newProfile
+        case renameProfile
+        case confirmDelete
+    }
+
+    var isPanel: Bool {
+        self != .profilePicker
+    }
 }
 
 /// Dims the popover and centers a panel over it. Escape or clicking the backdrop dismisses.
@@ -54,7 +65,7 @@ struct SettingsPanelView: View {
             }
 
             SettingRowView(title: "Buffer size") {
-                SegmentedPillView(
+                SegmentedControlView(
                     title: "Buffer size",
                     options: BufferFrames.allCases,
                     selection: Binding($controller.bufferFrames),
@@ -63,7 +74,7 @@ struct SettingsPanelView: View {
             }
 
             SettingRowView(title: "Bandwidth") {
-                SegmentedPillView(
+                SegmentedControlView(
                     title: "Bandwidth of this profile",
                     options: BandwidthPreset.allCases,
                     selection: $controller.bandwidthPreset,
@@ -160,7 +171,7 @@ struct ProfileNameView: View {
                 .textFieldStyle(.plain)
                 .padding(.horizontal, 8)
                 .frame(height: 26)
-                .card(fill: Theme.bgDim, border: isFocused ? Theme.accLine : Theme.line, radius: 6)
+                .card(fill: Theme.bgDim, border: isFocused ? Theme.accLine : Theme.line, radius: Theme.controlRadius)
                 .focused($isFocused)
                 .onSubmit(commit)
 

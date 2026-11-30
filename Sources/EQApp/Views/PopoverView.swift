@@ -24,12 +24,12 @@ struct PopoverView: View {
                 FooterView(controller: controller, telemetry: controller.telemetry)
             }
             .padding(Theme.padding)
-            .disabled(overlay != nil)
+            .disabled(overlay?.isPanel == true)
             .accessibilityHidden(overlay != nil)
 
-            if let overlay {
+            if case .panel(let panel) = overlay {
                 OverlayContainerView(dismiss: dismissOverlay) {
-                    switch overlay {
+                    switch panel {
                     case .settings:
                         SettingsPanelView(controller: controller, dismiss: dismissOverlay)
                     case .newProfile:
@@ -56,6 +56,7 @@ struct PopoverView: View {
                 .transition(.opacity)
             }
         }
+        .profilePicker(controller: controller, overlay: $overlay)
         .frame(width: Self.size.width, height: Self.size.height)
         .background(Theme.bg)
         .foregroundStyle(Theme.ink)
@@ -64,7 +65,7 @@ struct PopoverView: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: overlay)
         .onChange(of: controller.activeProfile.id) {
             // Never carry a rename or delete prompt over after a device switch or external reload.
-            if overlay == .renameProfile || overlay == .confirmDelete {
+            if overlay == .panel(.renameProfile) || overlay == .panel(.confirmDelete) {
                 overlay = nil
             }
         }
@@ -88,11 +89,15 @@ private struct TopBarView: View {
 
     var body: some View {
         HStack(spacing: Theme.spacing) {
-            HStack(spacing: Theme.spacing) {
-                DevicePillView(device: controller.currentDevice, status: controller.engineStatus)
-                ProfileMenuView(controller: controller, overlay: $overlay)
+            // Signal path as one joined control: the live output, then the profile it plays through.
+            HStack(spacing: 0) {
+                DeviceIndicatorView(device: controller.currentDevice, status: controller.engineStatus)
+                Theme.line.frame(width: 1)
+                ProfileTriggerView(name: controller.activeProfile.name, isOpen: overlay == .profilePicker) {
+                    overlay = .profilePicker
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .card(radius: Theme.controlRadius)
 
             Toggle("EQ", isOn: $controller.isEnabled)
                 .toggleStyle(PowerToggleStyle())
@@ -100,18 +105,20 @@ private struct TopBarView: View {
                 .help(controller.isEnabled ? "Bypass the equalizer" : "Enable the equalizer")
 
             Button("Settings", systemImage: "gearshape") {
-                overlay = .settings
+                overlay = .panel(.settings)
             }
             .labelStyle(.iconOnly)
-            .buttonStyle(ChipButtonStyle(height: 28, horizontalPadding: 0, cornerRadius: 8))
+            .buttonStyle(ChipButtonStyle(height: Theme.controlHeight, horizontalPadding: 0))
             .help("Settings")
         }
-        .frame(height: 28)
+        .frame(height: Theme.controlHeight)
     }
 }
 
-/// Active output device with a live engine status indicator.
-private struct DevicePillView: View {
+/// Active output device led by a live engine status lamp.
+private struct DeviceIndicatorView: View {
+    private static let maxWidth: Double = 200
+
     let device: OutputDevice?
     let status: EngineStatus
 
@@ -119,6 +126,10 @@ private struct DevicePillView: View {
 
     var body: some View {
         HStack(spacing: 7) {
+            Image(systemName: statusSymbol)
+                .font(.system(size: 6.5, weight: .bold))
+                .foregroundStyle(status.tint)
+                .shadow(color: status == .running ? Theme.live.opacity(0.8) : .clear, radius: 3)
             Image(systemName: device?.symbolName ?? "speaker.slash")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Theme.inkDim)
@@ -126,17 +137,10 @@ private struct DevicePillView: View {
                 .font(Theme.title)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Image(systemName: statusSymbol)
-                .font(.system(size: 6.5, weight: .bold))
-                .foregroundStyle(status.tint)
-                .shadow(color: status == .running ? Theme.live.opacity(0.8) : .clear, radius: 3)
         }
         .padding(.horizontal, 10)
-        .frame(height: 28)
-        .background(Theme.bgRaised, in: Capsule(style: .circular))
-        .overlay {
-            Capsule(style: .circular).strokeBorder(Theme.line)
-        }
+        .frame(maxWidth: Self.maxWidth, maxHeight: .infinity)
+        .fixedSize(horizontal: true, vertical: false)
         .help("\(device?.name ?? "No output device") — \(status.title)")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Output device")
@@ -154,58 +158,39 @@ private struct DevicePillView: View {
     }
 }
 
-/// Selects the profile bound to the current output device and manages custom profiles.
-private struct ProfileMenuView: View {
-    @ObservedObject var controller: AudioController
-    @Binding var overlay: PopoverOverlay?
+/// Shows the profile bound to the current output device and opens the profile picker beneath itself.
+private struct ProfileTriggerView: View {
+    private static let shape = UnevenRoundedRectangle(
+        bottomTrailingRadius: Theme.controlRadius,
+        topTrailingRadius: Theme.controlRadius
+    )
+
+    let name: String
+    let isOpen: Bool
+    let open: () -> Void
 
     var body: some View {
-        Menu {
-            Picker("Profile", selection: $controller.activeProfileID) {
-                ForEach(controller.profileStore.builtInProfiles) { profile in
-                    Text(profile.name).tag(profile.id)
-                }
-                if !controller.profileStore.customProfiles.isEmpty {
-                    Divider()
-                    ForEach(controller.profileStore.customProfiles) { profile in
-                        Text(profile.name).tag(profile.id)
-                    }
-                }
-            }
-            .pickerStyle(.inline)
-
-            Divider()
-            Button("New Profile…", systemImage: "plus") { overlay = .newProfile }
-            Button("Duplicate", systemImage: "plus.square.on.square", action: controller.duplicateActiveProfile)
-            Button("Rename…", systemImage: "pencil") { overlay = .renameProfile }
-                .disabled(controller.activeProfile.isProtected)
-
-            Divider()
-            Button("Reset to Flat", systemImage: "arrow.counterclockwise", action: controller.resetActiveProfile)
-                .disabled(controller.activeProfile.isProtected)
-            Button("Delete…", systemImage: "trash", role: .destructive) { overlay = .confirmDelete }
-                .disabled(controller.activeProfile.isProtected)
-        } label: {
+        Button(action: open) {
             HStack(spacing: 6) {
-                Text(controller.activeProfile.name)
+                Text(name)
                     .font(Theme.label)
                     .lineLimit(1)
+                Spacer(minLength: 0)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(Theme.inkDim)
+                    .foregroundStyle(isOpen ? Theme.acc : Theme.inkDim)
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, 10)
-            .frame(height: 28)
-            .card(radius: 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(isOpen ? Theme.hl : .clear, in: Self.shape)
             .contentShape(.rect)
         }
-        .menuStyle(.button)
         .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .hoverHighlight(in: .rect(cornerRadius: 8))
+        .hoverHighlight(in: Self.shape)
+        .anchorPreference(key: ProfileTriggerBoundsKey.self, value: .bounds) { $0 }
         .accessibilityLabel("Profile")
-        .accessibilityValue(controller.activeProfile.name)
+        .accessibilityValue(name)
         .help("Profile for this output device")
     }
 }
@@ -239,13 +224,7 @@ private struct VirtualDeviceTipView: View {
             tint: Theme.warn
         ) {
             Button("Dismiss tip", systemImage: "xmark", action: dismiss)
-                .labelStyle(.iconOnly)
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(Theme.inkDim)
-                .frame(width: 22, height: 22)
-                .contentShape(.rect)
-                .buttonStyle(.plain)
-                .hoverHighlight(in: .rect(cornerRadius: 6))
+                .buttonStyle(IconButtonStyle())
         }
     }
 }
@@ -297,82 +276,261 @@ private struct EqualizerCardView: View {
 
 // MARK: - Footer
 
-/// Headroom controls on the left, live telemetry and peak meter on the right.
+/// Console strip: headroom mode, preamp, and live output telemetry in hairline-divided modules.
 private struct FooterView: View {
     @ObservedObject var controller: AudioController
     let telemetry: TelemetryModel
 
     var body: some View {
-        HStack(alignment: .center, spacing: Theme.spacing) {
-            VStack(alignment: .leading, spacing: 5) {
-                SegmentedPillView(
+        HStack(spacing: 0) {
+            ConsoleModuleView {
+                Text("Headroom").caption()
+            } control: {
+                SegmentedControlView(
                     title: "Headroom",
                     options: HeadroomMode.allCases,
                     selection: Binding($controller.headroomMode),
                     label: \.title,
                     accent: controller.headroomMode.tint
                 )
-                .frame(width: 192)
-
-                if controller.headroomMode == .manual {
-                    ManualPreampView(preampDb: $controller.manualPreampDb)
-                } else {
-                    PreampReadoutView(telemetry: telemetry, isEnabled: controller.isEnabled)
-                }
             }
-            .frame(height: 44, alignment: .top)
+            .frame(width: 166)
 
-            Spacer(minLength: Theme.spacing)
+            Theme.line.frame(width: 1)
+
+            if controller.headroomMode == .manual {
+                ManualPreampView(preampDb: $controller.manualPreampDb, isActive: controller.isEnabled)
+            } else {
+                AutoPreampView(
+                    telemetry: telemetry,
+                    mode: controller.headroomMode,
+                    isEnabled: controller.isEnabled
+                )
+            }
+
+            Theme.line.frame(width: 1)
 
             TelemetryView(telemetry: telemetry, status: controller.engineStatus)
+                .frame(width: 170)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .fixedSize(horizontal: false, vertical: true)
         .card()
     }
 }
 
+// MARK: - Preamp module
+
+/// Manual mode: a precision fader under the chosen preamp readout.
 private struct ManualPreampView: View {
     @Binding var preampDb: Float
+    let isActive: Bool
 
     var body: some View {
-        HStack(spacing: 6) {
-            Slider(value: $preampDb, in: EQBands.manualPreampRange) {
-                Text("Manual preamp")
-            }
-            .labelsHidden()
-            .controlSize(.mini)
-            .frame(width: 126)
-
-            Text("\(preampDb.signedDecibels) dB")
-                .font(Theme.readout)
-                .frame(minWidth: 58, alignment: .trailing)
+        ConsoleModuleView {
+            PreampCaptionView(readout: "\(preampDb.signedDecibels) dB", isDimmed: !isActive)
+        } control: {
+            PreampFaderView(valueDb: $preampDb, isActive: isActive)
         }
-        .frame(height: 15)
     }
 }
 
-private struct PreampReadoutView: View {
+/// Clean and Punch: the same scale as a read-only gauge of the preamp the engine is applying.
+private struct AutoPreampView: View {
     @ObservedObject var telemetry: TelemetryModel
+    let mode: HeadroomMode
     let isEnabled: Bool
 
     var body: some View {
-        HStack(spacing: 5) {
-            Text("Preamp")
-                .font(Theme.label)
-                .foregroundStyle(Theme.inkMuted)
-            Text(value)
-                .font(Theme.readout)
-                .foregroundStyle(isEnabled ? Theme.ink : Theme.inkDim)
+        ConsoleModuleView {
+            PreampCaptionView(tag: appliedDb == nil ? nil : "Auto", tint: mode.tint, readout: readout, isDimmed: appliedDb == nil)
+        } control: {
+            PreampTrackView(valueDb: appliedDb, tint: mode.tint)
         }
-        .padding(.leading, 4)
-        .frame(height: 15)
-        .accessibilityElement(children: .combine)
+        .help("\(mode.title) sets the preamp automatically. Choose Manual to set it yourself.")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Preamp")
+        .accessibilityValue(appliedDb == nil ? readout : "\(readout), automatic")
     }
 
-    private var value: String {
+    /// `nil` while bypassed or before the engine reports a stream.
+    private var appliedDb: Float? {
+        isEnabled && telemetry.value.sampleRate > 0 ? telemetry.value.effectivePreampDb : nil
+    }
+
+    private var readout: String {
         if !isEnabled { return "Bypassed" }
-        guard telemetry.value.sampleRate > 0 else { return "— dB" }
-        return "\(telemetry.value.effectivePreampDb.signedDecibels) dB Auto"
+        return appliedDb.map { "\($0.signedDecibels) dB" } ?? "— dB"
+    }
+}
+
+private struct PreampCaptionView: View {
+    var tag: String?
+    var tint = Theme.acc
+    let readout: String
+    let isDimmed: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text("Preamp").caption()
+            if let tag {
+                Text(tag).caption(tint)
+            }
+            Text(readout)
+                .font(Theme.readout)
+                .foregroundStyle(isDimmed ? Theme.inkDim : Theme.ink)
+                .fixedSize()
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+}
+
+/// Horizontal preamp scale mirroring the band faders: recessed groove, 6 dB ticks, and an excursion
+/// bar from 0 dB that ends in a fader cap (Manual) or a slim needle (automatic modes).
+private struct PreampTrackView: View {
+    nonisolated static let capSize = CGSize(width: 12, height: 16)
+    private static let tickStepDb: Float = 6
+
+    /// `nil` draws the idle scale with no excursion.
+    let valueDb: Float?
+    let tint: Color
+    var isActive = true
+    var showsCap = false
+    var isHighlighted = false
+
+    var body: some View {
+        Canvas { context, size in
+            let range = EQBands.manualPreampRange
+            let midY = size.height / 2
+            func x(_ db: Float) -> Double {
+                let clamped = min(max(db, range.lowerBound), range.upperBound)
+                let fraction = Double((clamped - range.lowerBound) / (range.upperBound - range.lowerBound))
+                // Half-point snapping keeps ticks and the cap on Retina pixel boundaries.
+                return Self.capSize.width / 2 + (fraction * (size.width - Self.capSize.width) * 2).rounded() / 2
+            }
+            func bar(from minX: Double, to maxX: Double, height: Double) -> CGRect {
+                CGRect(x: minX, y: midY - height / 2, width: maxX - minX, height: height)
+            }
+
+            // Calibration ticks every 6 dB, with a taller accent tick at 0 dB.
+            for db in stride(from: range.lowerBound, through: range.upperBound, by: Self.tickStepDb) {
+                let tick = bar(from: x(db) - 0.5, to: x(db) + 0.5, height: db == 0 ? 14 : 8)
+                context.fill(Path(tick), with: .color(db == 0 ? Theme.accLine : Theme.line))
+            }
+
+            let groove = bar(from: x(range.lowerBound), to: x(range.upperBound), height: 3)
+            context.fill(Path(roundedRect: groove, cornerRadius: 1.5), with: .color(Theme.bgDim))
+
+            guard let valueDb else { return }
+            let position = x(valueDb)
+            let excursion = bar(from: min(x(0), position), to: max(x(0), position), height: 3)
+            context.fill(
+                Path(roundedRect: excursion, cornerRadius: 1.5),
+                with: .color(isActive ? tint.opacity(isHighlighted ? 0.72 : 0.55) : Theme.line)
+            )
+
+            let indicatorHeight: Double = showsCap ? Self.capSize.height - 8 : 10
+            if showsCap {
+                // Fader cap matching the band faders: drop shadow, crisp border, illuminated index line.
+                let cap = bar(
+                    from: position - Self.capSize.width / 2,
+                    to: position + Self.capSize.width / 2,
+                    height: Self.capSize.height
+                )
+                let capPath = Path(roundedRect: cap, cornerRadius: 4)
+                context.drawLayer { layer in
+                    layer.addFilter(.shadow(color: Theme.shadow, radius: 3, y: 2))
+                    layer.fill(capPath, with: .color(Theme.bgRaised))
+                }
+                let border = isHighlighted
+                    ? (isActive ? Theme.accLine : Theme.inkMuted.opacity(0.8))
+                    : Theme.inkMuted.opacity(0.45)
+                context.stroke(capPath, with: .color(border), lineWidth: 1)
+            }
+            context.drawLayer { layer in
+                if isActive {
+                    layer.addFilter(.shadow(color: tint.opacity(isHighlighted ? 1 : 0.85), radius: isHighlighted ? 4 : 3))
+                }
+                layer.fill(
+                    Path(roundedRect: bar(from: position - 1, to: position + 1, height: indicatorHeight), cornerRadius: 1),
+                    with: .color(isActive ? tint : Theme.inkMuted)
+                )
+            }
+        }
+    }
+}
+
+/// Manual preamp fader. Drag to adjust (hold Option for 0.1× fine control), nudge with the arrow keys,
+/// or double-click to reset to 0 dB.
+private struct PreampFaderView: View {
+    private static let fineFactor: Float = 0.1
+    private static let keyStepDb: Float = 0.5
+
+    @Binding var valueDb: Float
+    let isActive: Bool
+
+    @State private var isHovered = false
+    /// Unrounded position of the drag in progress, so slow Option drags move smoothly below 0.1 dB.
+    @State private var drag: (valueDb: Float, x: Double)?
+
+    var body: some View {
+        GeometryReader { proxy in
+            PreampTrackView(
+                valueDb: valueDb,
+                tint: Theme.acc,
+                isActive: isActive,
+                showsCap: true,
+                isHighlighted: isHovered || drag != nil
+            )
+            .contentShape(.rect)
+            .gesture(dragGesture(travel: proxy.size.width - PreampTrackView.capSize.width))
+            .simultaneousGesture(TapGesture(count: 2).onEnded { commit(0) })
+        }
+        .onHover { isHovered = $0 }
+        .pointerStyle(.columnResize)
+        .focusable(interactions: .activate)
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .downArrow, .upArrow], phases: [.down, .repeat]) { press in
+            let step = press.modifiers.contains(.option) ? Self.keyStepDb * Self.fineFactor : Self.keyStepDb
+            let isDecrement = press.key == .leftArrow || press.key == .downArrow
+            commit(valueDb + (isDecrement ? -step : step))
+            return .handled
+        }
+        .help("Manual preamp: drag or use the arrow keys. Option for fine steps, double-click to reset.")
+        .accessibilityElement()
+        .accessibilityLabel("Manual preamp")
+        .accessibilityValue("\(valueDb.signedDecibels) decibels")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: commit(valueDb + Self.keyStepDb)
+            case .decrement: commit(valueDb - Self.keyStepDb)
+            @unknown default: break
+            }
+        }
+    }
+
+    private func dragGesture(travel: Double) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { gesture in
+                guard travel > 0 else { return }
+                let previous = drag ?? (valueDb, gesture.startLocation.x)
+                let range = EQBands.manualPreampRange
+                let fine = NSEvent.modifierFlags.contains(.option) ? Self.fineFactor : 1
+                let delta = Float((gesture.location.x - previous.x) / travel) * (range.upperBound - range.lowerBound)
+                let value = min(max(previous.valueDb + delta * fine, range.lowerBound), range.upperBound)
+                drag = (value, gesture.location.x)
+                commit(value)
+            }
+            .onEnded { _ in
+                drag = nil
+            }
+    }
+
+    /// Writes `value` snapped to 0.1 dB and clamped to the manual preamp range.
+    private func commit(_ value: Float) {
+        let range = EQBands.manualPreampRange
+        let stepped = (min(max(value, range.lowerBound), range.upperBound) * 10).rounded() / 10
+        let normalized = stepped == 0 ? 0 : stepped
+        if normalized != valueDb {
+            valueDb = normalized
+        }
     }
 }

@@ -7,7 +7,7 @@ enum Theme {
     static let bg = color(0x0F0F13)
     /// Recessed wells: fader grooves, curve plot, and meter trough (`#09090b`).
     static let bgDim = color(0x09090B)
-    /// Cards, pills, and fader caps (`#19191e`).
+    /// Cards, controls, and fader caps (`#19191e`).
     static let bgRaised = color(0x19191E)
     /// Hairline borders and tick marks (`#24242b`).
     static let line = color(0x24242B)
@@ -34,7 +34,14 @@ enum Theme {
 
     static let shadow = Color.black.opacity(0.5)
 
+    /// Cards and console strips.
     static let cardRadius: Double = 10
+    /// Every control inside or beside a card: toolbar controls, buttons, segments, and banners.
+    static let controlRadius: Double = 7
+    /// Toolbar controls in the top bar.
+    static let controlHeight: Double = 28
+    /// Segmented controls and the control row of each console module.
+    static let compactHeight: Double = 22
     static let spacing: Double = 8
     static let padding: Double = 12
 
@@ -42,6 +49,7 @@ enum Theme {
     static let title = Font.system(size: 12, weight: .semibold)
     static let readout = Font.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit()
     static let micro = Font.system(size: 9, weight: .medium, design: .monospaced).monospacedDigit()
+    static let caption = Font.system(size: 9, weight: .semibold)
 
     private static func color(_ hex: UInt32) -> Color {
         Color(
@@ -151,12 +159,22 @@ extension View {
     }
 }
 
+extension Text {
+    /// Uppercase, tracked micro-caption for console modules and list sections.
+    func caption(_ tint: Color = Theme.inkMuted) -> some View {
+        font(Theme.caption)
+            .tracking(0.8)
+            .textCase(.uppercase)
+            .foregroundStyle(tint)
+            .lineLimit(1)
+    }
+}
+
 /// Compact bordered button used for toolbar icons and panel actions.
 struct ChipButtonStyle: ButtonStyle {
     var isProminent = false
     var height: Double = 24
     var horizontalPadding: Double = 10
-    var cornerRadius: Double = 6
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -167,9 +185,9 @@ struct ChipButtonStyle: ButtonStyle {
             .card(
                 fill: isProminent ? Theme.accDim : Theme.bgRaised,
                 border: isProminent ? Theme.accLine : Theme.line,
-                radius: cornerRadius
+                radius: Theme.controlRadius
             )
-            .hoverHighlight(in: .rect(cornerRadius: cornerRadius))
+            .hoverHighlight(in: .rect(cornerRadius: Theme.controlRadius))
             .opacity(configuration.isPressed ? 0.72 : 1)
             .contentShape(.rect)
     }
@@ -180,32 +198,31 @@ struct ChipButtonStyle: ButtonStyle {
     }
 }
 
-/// Illuminated violet pill toggle for enabling or bypassing the equalizer.
+/// Toolbar toggle for enabling or bypassing the equalizer: a neutral chip whose power glyph lights up.
 struct PowerToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button {
             configuration.isOn.toggle()
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Image(systemName: "power")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(configuration.isOn ? Theme.acc : Theme.inkMuted)
+                    .shadow(color: configuration.isOn ? Theme.acc.opacity(0.7) : .clear, radius: 3)
                     .accessibilityHidden(true)
                 configuration.label
                     .font(Theme.title)
+                    .foregroundStyle(configuration.isOn ? Theme.ink : Theme.inkDim)
                 Text(configuration.isOn ? "On" : "Off")
                     .font(Theme.label)
-                    .opacity(0.78)
-                    .frame(width: 20, alignment: .leading)
+                    .foregroundStyle(configuration.isOn ? Theme.inkDim : Theme.inkMuted)
+                    .frame(width: 19, alignment: .leading)
             }
-            .foregroundStyle(configuration.isOn ? Theme.acc : Theme.inkDim)
-            .padding(.horizontal, 11)
-            .frame(height: 28)
-            .background(configuration.isOn ? Theme.accDim : Theme.bgRaised, in: Capsule(style: .circular))
-            .overlay {
-                Capsule(style: .circular).strokeBorder(configuration.isOn ? Theme.accLine : Theme.line)
-            }
-            .hoverHighlight(in: Capsule(style: .circular))
-            .contentShape(Capsule(style: .circular))
+            .padding(.horizontal, 10)
+            .frame(height: Theme.controlHeight)
+            .card(border: configuration.isOn ? Theme.accLine : Theme.line, radius: Theme.controlRadius)
+            .hoverHighlight(in: .rect(cornerRadius: Theme.controlRadius))
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .accessibilityValue(configuration.isOn ? "On" : "Off")
@@ -213,41 +230,100 @@ struct PowerToggleStyle: ToggleStyle {
     }
 }
 
-/// Compact recessed segmented control.
-struct SegmentedPillView<Option: Hashable & Identifiable>: View {
+/// Flush segmented control: hairline cells with a tinted, crisply bordered selection.
+struct SegmentedControlView<Option: Hashable & Identifiable>: View {
     let title: String
     let options: [Option]
     @Binding var selection: Option?
     let label: (Option) -> String
     var accent = Theme.acc
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 0) {
             ForEach(options) { option in
                 let isSelected = option == selection
+                if option != options.first {
+                    Theme.line.frame(width: 1)
+                }
                 Button {
                     selection = option
                 } label: {
                     Text(label(option))
                         .font(Theme.label)
                         .foregroundStyle(isSelected ? accent : Theme.inkDim)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 20)
-                        .background(isSelected ? accent.opacity(Theme.dimOpacity) : .clear, in: Capsule(style: .circular))
-                        .overlay {
-                            Capsule(style: .circular).strokeBorder(isSelected ? accent.opacity(Theme.lineOpacity) : .clear)
-                        }
-                        .hoverHighlight(in: Capsule(style: .circular))
-                        .contentShape(Capsule(style: .circular))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(isSelected ? accent.opacity(Theme.dimOpacity) : .clear)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .hoverHighlight(in: .rect)
+                .overlay {
+                    // Covers the neighbouring hairlines so the selected cell is outlined in one tint.
+                    cellShape(for: option)
+                        .strokeBorder(isSelected ? accent.opacity(Theme.lineOpacity) : .clear)
+                        .padding(.leading, option == options.first ? 0 : -1)
+                        .padding(.trailing, option == options.last ? 0 : -1)
+                        .allowsHitTesting(false)
+                }
+                .zIndex(isSelected ? 1 : 0)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(2)
-        .background(Theme.bgDim, in: Capsule(style: .circular))
+        .frame(height: Theme.compactHeight)
+        .background {
+            RoundedRectangle(cornerRadius: Theme.controlRadius).strokeBorder(Theme.line)
+        }
+        .clipShape(.rect(cornerRadius: Theme.controlRadius))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: selection)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
+    }
+
+    /// Outer corners follow the control; inner edges stay square.
+    private func cellShape(for option: Option) -> UnevenRoundedRectangle {
+        let leading = option == options.first ? Theme.controlRadius : 0
+        let trailing = option == options.last ? Theme.controlRadius : 0
+        return UnevenRoundedRectangle(
+            topLeadingRadius: leading,
+            bottomLeadingRadius: leading,
+            bottomTrailingRadius: trailing,
+            topTrailingRadius: trailing
+        )
+    }
+}
+
+/// Borderless icon button for row actions and dismiss controls.
+struct IconButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .labelStyle(.iconOnly)
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(configuration.role == .destructive ? Theme.danger : Theme.inkDim)
+            .frame(width: 22, height: 22)
+            .hoverHighlight(in: .rect(cornerRadius: Theme.controlRadius))
+            .opacity(configuration.isPressed ? 0.6 : 1)
+            .contentShape(.rect)
+    }
+}
+
+/// One module of the footer console strip: a caption row razor-aligned above a control row.
+struct ConsoleModuleView<Caption: View, Control: View>: View {
+    @ViewBuilder let caption: Caption
+    @ViewBuilder let control: Control
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            caption
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: 12)
+            control
+                .frame(maxWidth: .infinity)
+                .frame(height: Theme.compactHeight)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
     }
 }
 
@@ -275,6 +351,6 @@ struct BannerView<Action: View>: View {
         .padding(.leading, 10)
         .padding(.trailing, 4)
         .frame(height: 30)
-        .card(fill: tint.opacity(Theme.dimOpacity), border: tint.opacity(Theme.lineOpacity), radius: 8)
+        .card(fill: tint.opacity(Theme.dimOpacity), border: tint.opacity(Theme.lineOpacity), radius: Theme.controlRadius)
     }
 }
