@@ -3,23 +3,51 @@
 
 #include "eq_core.h"
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+
 namespace eqrs {
 
+// Stereo 10-band peaking EQ.
+//
+// Threads: any number of control threads may call reset / setParams. One audio
+// thread at a time may call process*. All filter design and headroom analysis
+// happens on the control thread, which hands finished coefficients to the audio
+// thread through a wait-free triple buffer. The audio thread only interpolates
+// and filters.
+//
+// A parameter change glides over 20 ms per stage: a preamp cut lands before the
+// filters move and a preamp rise follows them, so a transition keeps the
+// headroom of both ends. Changes arriving mid-transition wait for it to finish,
+// and only the newest is applied.
 class DspKernel {
 public:
     explicit DspKernel(double sample_rate);
-    ~DspKernel() = default;
 
+    // Adopts a new sample rate; the next process call starts from silent filter state.
     void reset(double sample_rate);
     void setParams(const EqParams& params);
 
-    void processInterleaved(const float* in_lr, float* out_lr, uint32_t frames) noexcept;
-    void processPlanar(const float* in_l, const float* in_r, float* out_l, float* out_r, uint32_t frames) noexcept;
+    // Input and output may be the same buffers.
+    void processInterleaved(const float* in_lr, float* out_lr, uint32_t frames) noexcept [[clang::nonblocking]];
+    void processPlanar(
+        const float* in_l,
+        const float* in_r,
+        float* out_l,
+        float* out_r,
+        uint32_t frames
+    ) noexcept [[clang::nonblocking]];
 
+    // Preamp applied for the latest parameters; 0 dB while bypassed.
     float effectivePreampDb() const noexcept;
+    // `out_clipped` reports whether the safety ceiling engaged since the previous call.
     void getPeaksAndReset(float* out_in_peak_dbfs, float* out_out_peak_dbfs, bool* out_clipped) noexcept;
 
+    // Highest gain of the combined EQ curve, from 10 Hz to min(20 kHz, 0.48 * sample_rate).
     static float computeCascadePeakDb(const float gains_db[EQ_NUM_BANDS], float bandwidth_oct, double sample_rate) noexcept;
+    // EQ curve without preamp or clipping stages; flat while bypassed.
     static void computeMagnitudeCurve(
         const EqParams& params,
         double sample_rate,
@@ -28,10 +56,110 @@ public:
         size_t count
     ) noexcept;
 
+    // One band as a trapezoidal (TPT) state-variable filter:
+    // g = integrator gain, k = damping, m0..m2 = input / band-pass / low-pass mix.
+    struct SvfBand {
+        double g;
+        double k;
+        double m0;
+        double m1;
+        double m2;
+
+        bool operator==(const SvfBand&) const = default;
+    };
+
 private:
+    static constexpr int kChannels = 2;
+    static constexpr uint32_t kSlotMask = 0x3;
+    static constexpr uint32_t kFreshSlot = 0x4;
+
+    // Everything that is interpolated when parameters change.
+    struct Voicing {
+        SvfBand bands[EQ_NUM_BANDS];
+        double preamp;  // linear
+    };
+
+    struct Targets {
+        Voicing voicing;
+        double wet;      // 0 = bypassed, 1 = processed
+        double punch;    // amount of the punch soft clipper, 0 or 1
+        double ceiling;  // amount of the safety ceiling, 0 or 1
+        double fade_step;
+        uint32_t ramp_frames;
+        uint64_t reset_epoch;
+    };
+
+    struct SolvedBand {
+        double a1;
+        double a2;
+        double a3;
+    };
+
+    // Control thread, with control_mutex_ held.
+    void publishTargets();
+
+    // Audio thread.
+    void render(
+        const float* in_l,
+        const float* in_r,
+        float* out_l,
+        float* out_r,
+        size_t stride,
+        uint32_t frames
+    ) noexcept [[clang::nonblocking]];
+    void adoptPublishedTargets() noexcept [[clang::nonblocking]];
+    void startRamp() noexcept [[clang::nonblocking]];
+    void advanceRamp() noexcept [[clang::nonblocking]];
+    void solveBands() noexcept [[clang::nonblocking]];
+    void clearFilterState() noexcept [[clang::nonblocking]];
+    void filterFrame(const double (&in)[kChannels], double (&out)[kChannels]) noexcept [[clang::nonblocking]];
+
+    // Control-thread state. The mutex only serializes control callers; the audio thread never takes it.
+    std::mutex control_mutex_;
+    EqParams params_;
     double sample_rate_;
+    uint64_t reset_epoch_ = 1;
+    uint32_t writer_slot_ = 0;
+
+    // Handoff: each of the three slots is owned by the writer, the reader, or in flight.
+    Targets slots_[3] = {};
+    std::atomic<uint32_t> shared_slot_{1};
+    std::atomic<uint64_t> published_reset_epoch_{0};
+
+    // Audio-thread state.
+    uint32_t reader_slot_ = 2;
+    Targets target_ = {};
+    Voicing ramp_start_ = {};
+    Voicing live_ = {};
+    SolvedBand solved_[EQ_NUM_BANDS] = {};
+    uint32_t ramp_position_ = 0;
+    uint32_t ramp_length_ = 0;
+    uint32_t preamp_stage_start_ = 0;
+    uint32_t filter_stage_start_ = 0;
+    double wet_mix_ = 0.0;
+    double punch_mix_ = 0.0;
+    double ceiling_mix_ = 0.0;
+    double ic1_[EQ_NUM_BANDS][kChannels] = {};
+    double ic2_[EQ_NUM_BANDS][kChannels] = {};
+
+    // Published to control threads.
+    std::atomic<float> effective_preamp_db_{0.0f};
+    std::atomic<float> input_peak_{0.0f};
+    std::atomic<float> output_peak_{0.0f};
+    std::atomic<bool> ceiling_engaged_{false};
+
+    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+    static_assert(std::atomic<uint64_t>::is_always_lock_free);
+    static_assert(std::atomic<float>::is_always_lock_free);
+    static_assert(std::atomic<bool>::is_always_lock_free);
 };
 
 } // namespace eqrs
+
+// The opaque C handle is the kernel itself, so C++ audio callbacks can call the
+// nonblocking-checked process methods on it directly.
+struct EqDsp : eqrs::DspKernel {
+    using eqrs::DspKernel::DspKernel;
+};
 
 #endif // EQ_DSP_KERNEL_HPP
