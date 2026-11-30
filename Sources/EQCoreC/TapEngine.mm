@@ -1225,11 +1225,8 @@ struct EqEngine {
                 withMetrics([&](EqMetrics& m) { std::snprintf(m.last_error, sizeof(m.last_error), "%s", warning); });
                 emitStatus(EQ_STATUS_RUNNING, warning);
                 emitEvent(EQ_EVENT_PERMISSION_WARNING, warning);
-                return;
+                break;
             }
-            health.signal = TapSignal::Active;
-            health.silent_ticks = 0;
-            return;
         }
     }
 
