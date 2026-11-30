@@ -342,7 +342,7 @@ private struct AutoPreampView: View {
 
     var body: some View {
         ConsoleModuleView {
-            PreampCaptionView(tag: appliedDb == nil ? nil : "Auto", tint: mode.tint, readout: readout, isDimmed: appliedDb == nil)
+            PreampCaptionView(readout: readout, isDimmed: appliedDb == nil)
         } control: {
             PreampTrackView(valueDb: appliedDb, tint: mode.tint)
         }
@@ -364,17 +364,12 @@ private struct AutoPreampView: View {
 }
 
 private struct PreampCaptionView: View {
-    var tag: String?
-    var tint = Theme.acc
     let readout: String
     let isDimmed: Bool
 
     var body: some View {
         HStack(spacing: 5) {
             Text("Preamp").caption()
-            if let tag {
-                Text(tag).caption(tint)
-            }
             Text(readout)
                 .font(Theme.readout)
                 .foregroundStyle(isDimmed ? Theme.inkDim : Theme.ink)

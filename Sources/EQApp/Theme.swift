@@ -161,11 +161,11 @@ extension View {
 
 extension Text {
     /// Uppercase, tracked micro-caption for console modules and list sections.
-    func caption(_ tint: Color = Theme.inkMuted) -> some View {
+    func caption() -> some View {
         font(Theme.caption)
             .tracking(0.8)
             .textCase(.uppercase)
-            .foregroundStyle(tint)
+            .foregroundStyle(Theme.inkMuted)
             .lineLimit(1)
     }
 }

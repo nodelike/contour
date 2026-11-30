@@ -2,7 +2,8 @@ import AppKit
 import EQAppCore
 import SwiftUI
 
-/// One band column: precision vertical fader with monospaced dB readout and frequency label.
+/// One band column: precision vertical fader with the band's live level in its groove,
+/// a monospaced dB readout, and a frequency label.
 ///
 /// Drag vertically to adjust (hold Option for 0.1× fine control), scroll to nudge, or double-click to reset.
 struct EQSliderView: View {
@@ -21,18 +22,16 @@ struct EQSliderView: View {
     var body: some View {
         VStack(spacing: 4) {
             GeometryReader { proxy in
+                let isHighlighted = isHovered || isDragging
                 ZStack {
-                    BandMeterView(bandIndex: bandIndex, telemetry: telemetry)
-                    FaderTrackView(
-                        gainDb: gainDb,
-                        isActive: isActive,
-                        isHighlighted: isHovered || isDragging
-                    )
+                    FaderTrackView(gainDb: gainDb, isActive: isActive, isHighlighted: isHighlighted)
+                    BandMeterView(bandIndex: bandIndex, isActive: isActive, telemetry: telemetry)
+                    FaderCapView(gainDb: gainDb, isActive: isActive, isHighlighted: isHighlighted)
                 }
                 .overlay {
                     FaderInputView(
                         gainDb: gainDb,
-                        travel: proxy.size.height - FaderTrackView.thumbSize.height,
+                        travel: proxy.size.height - FaderGeometry.capSize.height,
                         setGain: setGain,
                         onDraggingChanged: { isDragging = $0 }
                     )
@@ -73,13 +72,24 @@ struct EQSliderView: View {
 // MARK: - Fader geometry & scale
 
 private enum FaderGeometry {
-    static func fraction(for gainDb: Float) -> Double {
+    static let capSize = CGSize(width: 26, height: 14)
+    private static let grooveWidth: Double = 4
+
+    /// Vertical centre of the cap at `gainDb` in a fader column of `height`.
+    static func y(for gainDb: Float, height: Double) -> Double {
         let range = EQBands.gainRange
-        return Double((gainDb - range.lowerBound) / (range.upperBound - range.lowerBound))
+        let fraction = Double((gainDb - range.lowerBound) / (range.upperBound - range.lowerBound))
+        return capSize.height / 2 + (1 - fraction) * (height - capSize.height)
     }
 
-    static func y(for gainDb: Float, height: Double, thumbHeight: Double) -> Double {
-        thumbHeight / 2 + (1 - fraction(for: gainDb)) * (height - thumbHeight)
+    /// Recessed channel spanning the cap's travel, centred on a Retina pixel boundary.
+    static func groove(in size: CGSize) -> CGRect {
+        CGRect(
+            x: size.width.rounded() / 2 - grooveWidth / 2,
+            y: capSize.height / 2,
+            width: grooveWidth,
+            height: size.height - capSize.height
+        )
     }
 }
 
@@ -97,11 +107,7 @@ struct FaderScaleView: View {
                     .frame(width: proxy.size.width, alignment: .trailing)
                     .position(
                         x: proxy.size.width / 2,
-                        y: FaderGeometry.y(
-                            for: mark,
-                            height: proxy.size.height,
-                            thumbHeight: FaderTrackView.thumbSize.height
-                        )
+                        y: FaderGeometry.y(for: mark, height: proxy.size.height)
                     )
             }
         }
@@ -111,55 +117,43 @@ struct FaderScaleView: View {
     }
 }
 
-// MARK: - Per-band routed level meter
+// MARK: - Fader layers, back to front
 
-/// Live routed per-band audio level rendered behind the fader groove and cap.
-/// Observes `TelemetryModel` in isolation so 30 Hz meter updates only redraw this bar.
-private struct BandMeterView: View {
-    private static let floorDb: Float = -60
-    private static let warnDb: Float = -6
-    private static let dangerDb: Float = -1
-    private static let barWidth: Double = 8
-    private static let haloWidth: Double = 12
+/// Bed of a fader: calibration ticks, the recessed groove, and the gain stem from 0 dB to the cap.
+private struct FaderTrackView: View {
+    private static let tickStepDb: Float = 6
+    private static let stemWidth: Double = 2
 
-    let bandIndex: Int
-    @ObservedObject var telemetry: TelemetryModel
+    let gainDb: Float
+    let isActive: Bool
+    let isHighlighted: Bool
 
     var body: some View {
         let levels = telemetry.value.bandLevelsDbfs
         let levelDb = levels.indices.contains(bandIndex) ? levels[bandIndex] : EngineTelemetry.silenceDb
 
         Canvas { context, size in
-            guard levelDb.isFinite, levelDb > Self.floorDb else { return }
+            let groove = FaderGeometry.groove(in: size)
+            func y(_ db: Float) -> Double {
+                FaderGeometry.y(for: db, height: size.height)
+            }
 
-            let top = FaderGeometry.y(
-                for: EQBands.gainRange.upperBound,
-                height: size.height,
-                thumbHeight: FaderTrackView.thumbSize.height
-            )
-            let bottom = FaderGeometry.y(
-                for: EQBands.gainRange.lowerBound,
-                height: size.height,
-                thumbHeight: FaderTrackView.thumbSize.height
-            )
-            let travel = max(bottom - top, 0)
-            guard travel > 0 else { return }
+            // Calibration ticks every 6 dB, with a wider accent tick at 0 dB.
+            for db in stride(from: EQBands.gainRange.lowerBound, through: EQBands.gainRange.upperBound, by: Self.tickStepDb) {
+                let isZero = db == 0
+                let width: Double = isZero ? 30 : 16
+                let tick = CGRect(x: groove.midX - width / 2, y: y(db) - 0.5, width: width, height: 1)
+                context.fill(Path(tick), with: .color(isZero ? Theme.accLine : Theme.line))
+            }
 
-            let normalized = Double(min(max((levelDb - Self.floorDb) / -Self.floorDb, 0), 1))
-            let barHeight = normalized * travel
-            guard barHeight >= 0.5 else { return }
+            context.fill(Path(roundedRect: groove, cornerRadius: groove.width / 2), with: .color(Theme.bgDim))
 
-            let midX = size.width / 2
-            let barY = bottom - barHeight
-            let startPoint = CGPoint(x: midX, y: bottom)
-            let endPoint = CGPoint(x: midX, y: top)
-
-            // Soft Aura Noir glow halo behind the bar without Gaussian blur overhead.
-            let haloRect = CGRect(
-                x: midX - Self.haloWidth / 2,
-                y: barY,
-                width: Self.haloWidth,
-                height: barHeight
+            // Slimmer than the groove, so the full-width level meter never reads as part of it.
+            let stem = CGRect(
+                x: groove.midX - Self.stemWidth / 2,
+                y: min(y(0), y(gainDb)),
+                width: Self.stemWidth,
+                height: abs(y(gainDb) - y(0))
             )
             let haloGradient = Gradient(stops: [
                 .init(color: Theme.live.opacity(0.05), location: 0.0),
@@ -169,103 +163,76 @@ private struct BandMeterView: View {
                 .init(color: Theme.danger.opacity(0.22), location: 1.0),
             ])
             context.fill(
-                Path(roundedRect: haloRect, cornerRadius: min(Self.haloWidth / 2, barHeight / 2)),
-                with: .linearGradient(haloGradient, startPoint: startPoint, endPoint: endPoint)
+                Path(roundedRect: stem, cornerRadius: Self.stemWidth / 2),
+                with: .color(isActive ? Theme.acc.opacity(isHighlighted ? 0.8 : 0.6) : Theme.line)
             )
+        }
+    }
+}
 
-            // Primary rounded level bar anchored to -60 dBFS (bottom) -> 0 dBFS (top).
-            let barRect = CGRect(
-                x: midX - Self.barWidth / 2,
-                y: barY,
-                width: Self.barWidth,
-                height: barHeight
-            )
-            let barPath = Path(roundedRect: barRect, cornerRadius: min(Self.barWidth / 2, barHeight / 2))
-            let barGradient = Gradient(stops: [
-                .init(color: Theme.live.opacity(0.16), location: 0.0),
-                .init(color: Theme.live.opacity(0.26), location: 0.85),
-                .init(color: Theme.warn.opacity(0.36), location: 0.90),
-                .init(color: Theme.danger.opacity(0.46), location: 0.985),
-                .init(color: Theme.danger.opacity(0.52), location: 1.0),
-            ])
-            context.fill(
-                barPath,
-                with: .linearGradient(barGradient, startPoint: startPoint, endPoint: endPoint)
-            )
+/// Live routed level of one band, filling the groove from -60 dBFS at the bottom to 0 dBFS at the top.
+/// Observes `TelemetryModel` in isolation so 30 Hz meter updates redraw only this bar.
+private struct BandMeterView: View {
+    private static let floorDb: Float = -60
+    private static let clipDb: Float = -1
+    private static let clipTipHeight: Double = 2
 
-            // Crisp top-edge crest matching the active dBFS zone.
-            let crestColor: Color = if levelDb >= Self.dangerDb {
-                Theme.danger
-            } else if levelDb >= Self.warnDb {
-                Theme.warn
-            } else {
-                Theme.live
+    let bandIndex: Int
+    let isActive: Bool
+    @ObservedObject var telemetry: TelemetryModel
+
+    var body: some View {
+        let levels = telemetry.value.bandLevelsDbfs
+        let levelDb = levels.indices.contains(bandIndex) ? levels[bandIndex] : EngineTelemetry.silenceDb
+
+        Canvas { context, size in
+            guard levelDb > Self.floorDb else { return }
+
+            let groove = FaderGeometry.groove(in: size)
+            let fraction = Double(min((levelDb - Self.floorDb) / -Self.floorDb, 1))
+            let top = groove.maxY - fraction * groove.height
+
+            let fill = Path(CGRect(x: groove.minX, y: top, width: groove.width, height: groove.maxY - top))
+            context.clip(to: Path(roundedRect: groove, cornerRadius: groove.width / 2))
+            // Repaints the groove first so the gain stem never shows through the level.
+            context.fill(fill, with: .color(Theme.bgDim))
+            context.fill(fill, with: .color(isActive ? Theme.acc.opacity(0.8) : Theme.inkMuted))
+            if levelDb >= Self.clipDb {
+                let tip = CGRect(x: groove.minX, y: top, width: groove.width, height: Self.clipTipHeight)
+                context.fill(Path(tip), with: .color(Theme.danger))
             }
-            context.clip(to: barPath)
-            let crest = CGRect(x: barRect.minX, y: barRect.minY, width: barRect.width, height: min(2, barHeight))
-            context.fill(Path(crest), with: .color(crestColor.opacity(0.55)))
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 }
 
-// MARK: - Fader track canvas
-
-private struct FaderTrackView: View {
-    nonisolated static let thumbSize = CGSize(width: 26, height: 14)
-    private static let tickStepDb: Float = 6
-
+/// Fader cap, drawn over the level meter so it always reads crisply.
+private struct FaderCapView: View {
     let gainDb: Float
     let isActive: Bool
     let isHighlighted: Bool
 
     var body: some View {
         Canvas { context, size in
-            let midX = size.width / 2
-            func y(_ db: Float) -> Double {
-                FaderGeometry.y(for: db, height: size.height, thumbHeight: Self.thumbSize.height)
-            }
-
-            // Calibration ticks every 6 dB, with a wider accent tick at 0 dB.
-            for db in stride(from: EQBands.gainRange.lowerBound, through: EQBands.gainRange.upperBound, by: Self.tickStepDb) {
-                let isZero = db == 0
-                let width: Double = isZero ? 30 : 16
-                let tick = CGRect(x: midX - width / 2, y: y(db) - 0.5, width: width, height: 1)
-                context.fill(Path(tick), with: .color(isZero ? Theme.accLine : Theme.line))
-            }
-
-            // Recessed groove & active excursion bar from 0 dB.
-            let top = y(EQBands.gainRange.upperBound)
-            let bottom = y(EQBands.gainRange.lowerBound)
-            let groove = CGRect(x: midX - 1.5, y: top, width: 3, height: bottom - top)
-            context.fill(Path(roundedRect: groove, cornerRadius: 1.5), with: .color(Theme.bgDim))
-
-            let level = CGRect(x: midX - 1.5, y: min(y(0), y(gainDb)), width: 3, height: abs(y(gainDb) - y(0)))
-            context.fill(
-                Path(roundedRect: level, cornerRadius: 1.5),
-                with: .color(isActive ? Theme.acc.opacity(isHighlighted ? 0.72 : 0.55) : Theme.line)
+            let cap = CGRect(
+                x: FaderGeometry.groove(in: size).midX - FaderGeometry.capSize.width / 2,
+                y: FaderGeometry.y(for: gainDb, height: size.height) - FaderGeometry.capSize.height / 2,
+                width: FaderGeometry.capSize.width,
+                height: FaderGeometry.capSize.height
             )
-
-            // Studio fader cap with drop shadow and crisp border.
-            let thumb = CGRect(
-                x: midX - Self.thumbSize.width / 2,
-                y: y(gainDb) - Self.thumbSize.height / 2,
-                width: Self.thumbSize.width,
-                height: Self.thumbSize.height
-            )
-            let thumbPath = Path(roundedRect: thumb, cornerRadius: 4)
+            let capPath = Path(roundedRect: cap, cornerRadius: 4)
             context.drawLayer { layer in
                 layer.addFilter(.shadow(color: Theme.shadow, radius: 3, y: 2))
-                layer.fill(thumbPath, with: .color(Theme.bgRaised))
+                layer.fill(capPath, with: .color(Theme.bgRaised))
             }
             let borderColor = isHighlighted
                 ? (isActive ? Theme.accLine : Theme.inkMuted.opacity(0.8))
                 : Theme.inkMuted.opacity(0.45)
-            context.stroke(thumbPath, with: .color(borderColor), lineWidth: 1)
+            context.stroke(capPath, with: .color(borderColor), lineWidth: 1)
 
             // Illuminated center indicator bar on the cap.
-            let centerLine = CGRect(x: thumb.minX + 5, y: thumb.midY - 1, width: thumb.width - 10, height: 2)
+            let centerLine = CGRect(x: cap.minX + 5, y: cap.midY - 1, width: cap.width - 10, height: 2)
             context.drawLayer { layer in
                 if isActive {
                     layer.addFilter(.shadow(color: Theme.acc.opacity(isHighlighted ? 1 : 0.85), radius: isHighlighted ? 4 : 3))
