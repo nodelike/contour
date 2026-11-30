@@ -153,7 +153,12 @@ private func measuredGainDb(_ params: EqParams, _ freq: Double, _ sampleRate: Do
 private func octaveQ(_ bandwidth: Double) -> Double { pow(2, bandwidth).squareRoot() / (pow(2, bandwidth) - 1) }
 
 /// Magnitude of the analog peaking prototype the digital filters are matched to.
-private func analogGainDb(_ freq: Double, center: Double, gainDb: Double, bandwidth: Double = 0.5) -> Double {
+private func analogGainDb(
+    _ freq: Double,
+    center: Double,
+    gainDb: Double,
+    bandwidth: Double = Double(EQ_DEFAULT_BANDWIDTH_OCT)
+) -> Double {
     let x = freq / center
     let a = pow(10, gainDb / 40)
     let q = octaveQ(bandwidth)
@@ -165,7 +170,7 @@ private func analogGainDb(_ freq: Double, center: Double, gainDb: Double, bandwi
 private func cookbookGainDb(_ freq: Double, center: Double, gainDb: Double, _ sampleRate: Double) -> Double {
     let w0 = 2 * .pi * center / sampleRate
     let a = pow(10, gainDb / 40)
-    let alpha = sin(w0) * sinh(log(2) / 2 * 0.5 * w0 / sin(w0))
+    let alpha = sin(w0) * sinh(log(2) / 2 * Double(EQ_DEFAULT_BANDWIDTH_OCT) * w0 / sin(w0))
     let w = 2 * .pi * freq / sampleRate
     func power(_ c0: Double, _ c1: Double, _ c2: Double) -> Double {
         let re = c0 + c1 * cos(w) + c2 * cos(2 * w)
@@ -294,8 +299,8 @@ final class DspKernelTests: XCTestCase {
         }
         XCTAssertEqual(response(0.001), response(0.1))
         XCTAssertEqual(response(100), response(4))
-        XCTAssertEqual(response(0), response(0.5))
-        XCTAssertEqual(response(.nan), response(0.5))
+        XCTAssertEqual(response(0), response(EQ_DEFAULT_BANDWIDTH_OCT))
+        XCTAssertEqual(response(.nan), response(EQ_DEFAULT_BANDWIDTH_OCT))
     }
 
     func testMagnitudeCurveIsPureEqAndFlatWhenBypassed() {
@@ -434,7 +439,7 @@ final class DspKernelTests: XCTestCase {
 
     func testOutOfRangeAndNonFiniteGainsAreSanitized() {
         let wild = bare([100, -100, .nan, .infinity, -.infinity, 0, 0, 0, 0, 0])
-        let safe = bare([24, -24, 0, 0, 0, 0, 0, 0, 0, 0])
+        let safe = bare([EQ_MAX_GAIN_DB, EQ_MIN_GAIN_DB, 0, 0, 0, 0, 0, 0, 0, 0])
         let freqs = logSpace(10, 20000, 100)
         XCTAssertEqual(curve(wild, 48000, freqs), curve(safe, 48000, freqs))
         XCTAssertEqual(cascadePeak(wild, 48000), cascadePeak(safe, 48000))
@@ -574,6 +579,37 @@ final class DspKernelTests: XCTestCase {
         XCTAssertLessThanOrEqual(maxStep(out), allowed * 1.01)
     }
 
+    func testBypassIsBitExactAboveSafetyKneeAndCrossfadesCleanly() {
+        let sampleRate = 48000.0
+        var params = eq_params_default_s15_ap6()
+        params.safety_ceiling_enabled = true
+        params.bypass = true
+
+        // Hot master signal peaking at 0 dBFS (well above the -0.5 dBFS / 0.944 safety knee).
+        var hot = sine(100, sampleRate, amplitude: 0.99, count: 9600)
+        hot[1200] = 1.0
+        hot[1201] = -1.0
+
+        let bypassedDsp = Dsp(sampleRate, params)
+        let bypassedOut = bypassedDsp.run(hot, block: 64)
+        XCTAssertEqual(bypassedOut, hot, "bypass must be bit-exact dry passthrough even above -0.5 dBFS")
+        XCTAssertFalse(bypassedDsp.peaks().clipped, "bypass must never report safety ceiling engagement")
+
+        // Toggling bypass off -> on -> off on a full-scale signal must crossfade smoothly with zero snap.
+        params.bypass = false
+        let toggleDsp = Dsp(sampleRate, params)
+        let tone = sine(100, sampleRate, amplitude: 0.99, count: 4800)
+        var stitched = toggleDsp.run(tone, block: 64)
+        params.bypass = true
+        toggleDsp.set(params)
+        stitched += toggleDsp.run(tone, block: 64)
+        XCTAssertEqual(Array(stitched.suffix(4000)), Array(tone.suffix(4000)), "returns to bit-exact dry after fade")
+        params.bypass = false
+        toggleDsp.set(params)
+        stitched += toggleDsp.run(tone, block: 64)
+        XCTAssertLessThan(maxStep(stitched), 0.025, "toggling bypass above safety knee must not step")
+    }
+
     func testHeadroomModeAndCeilingChangesDoNotStep() {
         var params = bare(uniform(0), preamp: 6)
         let input = sine(100, 48000, amplitude: 0.9, count: 4800)
@@ -681,5 +717,75 @@ final class DspKernelTests: XCTestCase {
             _ = dsp.peaks()
             blocks += 1
         }
+    }
+
+    func testNullPointersAndZeroFramesAreSafe() {
+        eq_dsp_destroy(nil)
+        eq_dsp_reset(nil, 48000)
+        eq_dsp_set_params(nil, nil)
+        eq_dsp_process_interleaved(nil, nil, nil, 0)
+        eq_dsp_process_planar(nil, nil, nil, nil, nil, 0)
+        XCTAssertEqual(eq_dsp_get_effective_preamp_db(nil), 0)
+        XCTAssertEqual(eq_dsp_compute_cascade_peak_db(nil, EQ_DEFAULT_BANDWIDTH_OCT, 48000), 0)
+        eq_dsp_compute_magnitude_curve(nil, 48000, nil, nil, 0)
+        eq_dsp_get_peaks_and_reset(nil, nil, nil, nil)
+
+        let dsp = Dsp(48000, eq_params_default_flat())
+        eq_dsp_process_interleaved(dsp.handle, nil, nil, 64)
+        eq_dsp_process_planar(dsp.handle, nil, nil, nil, nil, 64)
+        var input: Float = 0.25
+        var output: Float = 0.25
+        eq_dsp_process_interleaved(dsp.handle, &input, &output, 0)
+        XCTAssertEqual(output, 0.25)
+    }
+
+    func testEngineLifecycleAndDeviceEnumeration() {
+        // Null handle safety across engine C ABI.
+        eq_engine_destroy(nil)
+        XCTAssertFalse(eq_engine_start(nil, 64))
+        eq_engine_stop(nil)
+        eq_engine_set_params(nil, nil)
+        eq_engine_set_buffer_frames(nil, 64)
+        eq_engine_set_device_change_callback(nil, nil, nil)
+        eq_engine_set_status_change_callback(nil, nil, nil)
+        XCTAssertFalse(eq_engine_get_default_output_device(nil))
+
+        var nullMetrics = EqMetrics()
+        eq_engine_get_metrics(nil, &nullMetrics)
+        XCTAssertEqual(nullMetrics.status, EQ_STATUS_STOPPED)
+        XCTAssertEqual(nullMetrics.input_peak_dbfs, -120)
+        XCTAssertEqual(nullMetrics.output_peak_dbfs, -120)
+
+        // Device enumeration works consistently without starting capture.
+        let count = eq_engine_list_output_devices(nil, 0)
+        var devices = [EqDeviceInfo](repeating: EqDeviceInfo(), count: count + 2)
+        let written = devices.withUnsafeMutableBufferPointer {
+            eq_engine_list_output_devices($0.baseAddress, $0.count)
+        }
+        XCTAssertLessThanOrEqual(written, count + 2)
+        var defaultDevice = EqDeviceInfo()
+        if eq_engine_get_default_output_device(&defaultDevice) {
+            XCTAssertGreaterThan(defaultDevice.channels, 0)
+        }
+
+        // Stopped engine lifecycle: create -> configure -> read metrics -> stop -> destroy.
+        guard let engine = eq_engine_create() else {
+            XCTFail("eq_engine_create returned nil")
+            return
+        }
+        var params = eq_params_default_s15_ap6()
+        eq_engine_set_params(engine, &params)
+        eq_engine_set_buffer_frames(engine, 128)
+
+        var metrics = EqMetrics()
+        eq_engine_get_metrics(engine, &metrics)
+        XCTAssertEqual(metrics.status, EQ_STATUS_STOPPED)
+        XCTAssertLessThan(metrics.effective_preamp_db, -14.0)
+        XCTAssertEqual(metrics.input_peak_dbfs, -120)
+        XCTAssertEqual(metrics.output_peak_dbfs, -120)
+        XCTAssertFalse(metrics.clipping_prevented)
+
+        eq_engine_stop(engine)
+        eq_engine_destroy(engine)
     }
 }

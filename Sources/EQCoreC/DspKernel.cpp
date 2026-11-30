@@ -10,12 +10,11 @@
 #include <xmmintrin.h>
 #endif
 
-namespace eqrs {
+namespace contour {
 namespace {
 
 constexpr double kPi = std::numbers::pi;
 
-constexpr double kDefaultSampleRate = 48000.0;
 constexpr double kMinSampleRate = 1000.0;
 constexpr double kMaxSampleRate = 3072000.0;
 constexpr float kMinBandwidthOct = 0.1f;
@@ -39,11 +38,9 @@ constexpr double kPunchCeiling = 0.9440608762859234;  // -0.5 dBFS
 constexpr double kSafetyKnee = kPunchCeiling;         // so punch output passes the ceiling untouched
 constexpr double kSafetyCeiling = 0.98849;            // just under -0.1 dBFS, also after rounding to float
 
-constexpr float kMeterFloorDbfs = -120.0f;
-
 double usableSampleRate(double sample_rate) noexcept {
     const bool usable = std::isfinite(sample_rate) && sample_rate >= kMinSampleRate && sample_rate <= kMaxSampleRate;
-    return usable ? sample_rate : kDefaultSampleRate;
+    return usable ? sample_rate : DspKernel::kDefaultSampleRate;
 }
 
 float clampedOrDefault(float value, float low, float high, float fallback) noexcept {
@@ -270,7 +267,7 @@ void raisePeak(std::atomic<float>& meter, float peak) noexcept [[clang::nonblock
 }
 
 float toDbfs(float peak) noexcept {
-    return peak > 0.0f ? std::max(kMeterFloorDbfs, 20.0f * std::log10(peak)) : kMeterFloorDbfs;
+    return peak > 0.0f ? std::max(DspKernel::kMeterFloorDbfs, 20.0f * std::log10(peak)) : DspKernel::kMeterFloorDbfs;
 }
 
 } // namespace
@@ -455,11 +452,15 @@ void DspKernel::render(
             if (punch_mix_ > 0.0) {
                 processed += punch_mix_ * (softClip(processed, kPunchKnee, kPunchCeiling) - processed);
             }
-            double sample = dry[channel] + wet_mix_ * (processed - dry[channel]);
-            if (ceiling_mix_ > 0.0 && __builtin_fabs(sample) > kSafetyKnee) {
-                sample += ceiling_mix_ * (softClip(sample, kSafetyKnee, kSafetyCeiling) - sample);
-                ceiling_engaged = true;
+            // Ceiling protects the processed path only, so bypass stays bit-exact dry passthrough
+            // even on hot masters (> -0.5 dBFS) while still crossfading cleanly on toggle.
+            if (ceiling_mix_ > 0.0 && __builtin_fabs(processed) > kSafetyKnee) {
+                processed += ceiling_mix_ * (softClip(processed, kSafetyKnee, kSafetyCeiling) - processed);
+                if (wet_mix_ > 0.0) ceiling_engaged = true;
             }
+            const double sample = wet_mix_ == 0.0
+                ? dry[channel]
+                : (wet_mix_ == 1.0 ? processed : dry[channel] + wet_mix_ * (processed - dry[channel]));
             result[channel] = static_cast<float>(sample);
             input_peak = __builtin_fmaxf(input_peak, __builtin_fabsf(static_cast<float>(dry[channel])));
             output_peak = __builtin_fmaxf(output_peak, __builtin_fabsf(result[channel]));
@@ -540,7 +541,7 @@ void DspKernel::computeMagnitudeCurve(
     }
 }
 
-} // namespace eqrs
+} // namespace contour
 
 extern "C" {
 
@@ -571,7 +572,7 @@ void eq_dsp_reset(EqDsp* dsp, double sample_rate) { if (dsp) dsp->reset(sample_r
 void eq_dsp_set_params(EqDsp* dsp, const EqParams* params) { if (dsp && params) dsp->setParams(*params); }
 
 float eq_dsp_compute_cascade_peak_db(const float gains_db[EQ_NUM_BANDS], float bandwidth_oct, double sample_rate) {
-    return gains_db ? eqrs::DspKernel::computeCascadePeakDb(gains_db, bandwidth_oct, sample_rate) : 0.0f;
+    return gains_db ? contour::DspKernel::computeCascadePeakDb(gains_db, bandwidth_oct, sample_rate) : 0.0f;
 }
 
 void eq_dsp_compute_magnitude_curve(
@@ -582,7 +583,7 @@ void eq_dsp_compute_magnitude_curve(
     size_t count
 ) {
     if (!params || !freqs_hz || !out_db) return;
-    eqrs::DspKernel::computeMagnitudeCurve(*params, sample_rate, freqs_hz, out_db, count);
+    contour::DspKernel::computeMagnitudeCurve(*params, sample_rate, freqs_hz, out_db, count);
 }
 
 void eq_dsp_process_interleaved(EqDsp* dsp, const float* in_lr, float* out_lr, uint32_t frames) {

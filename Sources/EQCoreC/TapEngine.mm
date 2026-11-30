@@ -28,6 +28,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -41,8 +42,9 @@ __asm__(".linker_option \"-framework\", \"AppKit\"");
 
 namespace {
 
+using contour::DspKernel;
+
 constexpr uint32_t kDefaultBufferFrames = 64;
-constexpr double kFallbackSampleRate = 48000.0;  // until a device reports its own
 constexpr uint32_t kScratchFrames = 4096;
 constexpr int64_t kDeviceDebounceMs = 50;
 constexpr int64_t kServiceRestartDelayMs = 250;
@@ -52,7 +54,6 @@ constexpr int kStallTicks = 2;
 constexpr int kMaxBackoffTicks = 32;
 constexpr int kSilentTapTicks = 3;
 constexpr auto kPeakCacheWindow = std::chrono::milliseconds(50);
-constexpr float kFloorDbfs = -120.0f;
 NSString* const kAggregateUIDPrefix = @"com.nodelike.contour.agg.";
 
 // ---------------------------------------------------------------------------
@@ -91,16 +92,23 @@ std::vector<AudioObjectID> getObjectList(AudioObjectID object, AudioObjectProper
     return ids;
 }
 
-uint32_t channelCount(AudioObjectID device, AudioObjectPropertyScope scope) {
+struct StreamShape {
+    uint32_t buffers = 0;
+    uint32_t channels = 0;
+};
+
+StreamShape streamShape(AudioObjectID device, AudioObjectPropertyScope scope) {
     const auto addr = address(kAudioDevicePropertyStreamConfiguration, scope);
     UInt32 size = 0;
-    if (AudioObjectGetPropertyDataSize(device, &addr, 0, nullptr, &size) != noErr || size < sizeof(UInt32)) return 0;
+    if (AudioObjectGetPropertyDataSize(device, &addr, 0, nullptr, &size) != noErr || size < sizeof(UInt32)) {
+        return {};
+    }
     std::vector<std::max_align_t> storage(size / sizeof(std::max_align_t) + 1);
     auto* list = reinterpret_cast<AudioBufferList*>(storage.data());
-    if (AudioObjectGetPropertyData(device, &addr, 0, nullptr, &size, list) != noErr) return 0;
-    uint32_t channels = 0;
-    for (UInt32 i = 0; i < list->mNumberBuffers; ++i) channels += list->mBuffers[i].mNumberChannels;
-    return channels;
+    if (AudioObjectGetPropertyData(device, &addr, 0, nullptr, &size, list) != noErr) return {};
+    StreamShape shape{list->mNumberBuffers, 0};
+    for (UInt32 i = 0; i < list->mNumberBuffers; ++i) shape.channels += list->mBuffers[i].mNumberChannels;
+    return shape;
 }
 
 // Truncates on a UTF-8 character boundary.
@@ -141,10 +149,10 @@ bool isForwardingRouter(NSString* uid, NSString* name) {
 }
 
 bool fillDeviceInfo(AudioObjectID device, EqDeviceInfo& info) {
-    const uint32_t channels = channelCount(device, kAudioObjectPropertyScopeOutput);
+    const uint32_t channels = streamShape(device, kAudioObjectPropertyScopeOutput).channels;
     if (channels == 0) return false;
     NSString* uid = getString(device, kAudioDevicePropertyDeviceUID);
-    if (!uid || [uid hasPrefix:kAggregateUIDPrefix]) return false;
+    if (!uid || uid.length == 0 || [uid hasPrefix:kAggregateUIDPrefix]) return false;
     NSString* name = getString(device, kAudioObjectPropertyName) ?: uid;
 
     std::memset(&info, 0, sizeof(info));
@@ -191,10 +199,10 @@ bool otherProcessPlaysTo(AudioObjectID device) {
 // Real-time IO
 
 struct IOContext {
-    eqrs::DspKernel* dsp = nullptr;
+    DspKernel* dsp = nullptr;
     std::atomic<uint64_t> callbacks{0};
     std::atomic<bool> signal_seen{false};
-    uint32_t tap_buffer = 0;  // index of the first tap stream in inInputData
+    uint32_t tap_buffer = 0;  // index of the first tap AudioBuffer in inInputData
     float scratch_in_l[kScratchFrames];
     float scratch_in_r[kScratchFrames];
     float scratch_out_l[kScratchFrames];
@@ -218,18 +226,29 @@ Channel channelAt(const AudioBuffer& buffer, uint32_t channel) noexcept [[clang:
     return {static_cast<float*>(buffer.mData) + channel, stride, frames};
 }
 
-// Left/right of the stream starting at `first`: interleaved in one buffer, or planar across two.
-void stereoPair(const AudioBufferList* list, uint32_t first, Channel& left, Channel& right) noexcept
-    [[clang::nonblocking]] {
-    left = {};
-    right = {};
-    if (!list || first >= list->mNumberBuffers) return;
-    left = channelAt(list->mBuffers[first], 0);
-    if (list->mBuffers[first].mNumberChannels >= 2) {
-        right = channelAt(list->mBuffers[first], 1);
-    } else if (first + 1 < list->mNumberBuffers) {
-        right = channelAt(list->mBuffers[first + 1], 0);
+uint32_t countChannels(const AudioBufferList* list, uint32_t first) noexcept [[clang::nonblocking]] {
+    if (!list || first >= list->mNumberBuffers) return 0;
+    uint32_t total = 0;
+    for (UInt32 b = first; b < list->mNumberBuffers; ++b) total += list->mBuffers[b].mNumberChannels;
+    return total;
+}
+
+Channel channelInList(const AudioBufferList* list, uint32_t first, uint32_t index) noexcept [[clang::nonblocking]] {
+    if (!list || first >= list->mNumberBuffers) return {};
+    uint32_t remaining = index;
+    for (UInt32 b = first; b < list->mNumberBuffers; ++b) {
+        const AudioBuffer& buffer = list->mBuffers[b];
+        if (remaining < buffer.mNumberChannels) return channelAt(buffer, remaining);
+        remaining -= buffer.mNumberChannels;
     }
+    return {};
+}
+
+bool hasSignal(const Channel& ch, uint32_t frames) noexcept [[clang::nonblocking]] {
+    for (uint32_t i = 0; i < frames; ++i) {
+        if (ch.data[i * ch.stride] != 0.0f) return true;
+    }
+    return false;
 }
 
 OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* input, const AudioTimeStamp*,
@@ -238,30 +257,32 @@ OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* inp
     context->callbacks.fetch_add(1, std::memory_order_relaxed);
     if (!output) return noErr;
 
-    // Silence everything first: extra channels and any early return stay clean.
+    // Silence everything first: unmatched extra channels and any early return stay clean.
     for (UInt32 i = 0; i < output->mNumberBuffers; ++i) {
         AudioBuffer& buffer = output->mBuffers[i];
         if (buffer.mData) __builtin_memset(buffer.mData, 0, buffer.mDataByteSize);
     }
 
-    Channel in_l, in_r, out_l, out_r;
-    stereoPair(input, context->tap_buffer, in_l, in_r);
-    stereoPair(output, 0, out_l, out_r);
+    const uint32_t in_channels = countChannels(input, context->tap_buffer);
+    const uint32_t out_channels = countChannels(output, 0);
+    if (in_channels == 0 || out_channels == 0) return noErr;
+
+    const Channel in_l = channelInList(input, context->tap_buffer, 0);
+    const Channel raw_in_r = in_channels >= 2 ? channelInList(input, context->tap_buffer, 1) : Channel{};
+    const Channel in_r = raw_in_r.data ? raw_in_r : in_l;
+    const Channel out_l = channelInList(output, 0, 0);
+    const Channel out_r = out_channels >= 2 ? channelInList(output, 0, 1) : Channel{};
     if (!in_l.data || !out_l.data) return noErr;
-    if (!in_r.data) in_r = in_l;
 
     uint32_t frames = in_l.frames < in_r.frames ? in_l.frames : in_r.frames;
     if (out_l.frames < frames) frames = out_l.frames;
     if (out_r.data && out_r.frames < frames) frames = out_r.frames;
     if (frames == 0) return noErr;
 
-    if (!context->signal_seen.load(std::memory_order_relaxed)) {
-        for (uint32_t i = 0; i < frames; ++i) {
-            if (in_l.data[i * in_l.stride] != 0.0f || in_r.data[i * in_r.stride] != 0.0f) {
-                context->signal_seen.store(true, std::memory_order_relaxed);
-                break;
-            }
-        }
+    bool seen = context->signal_seen.load(std::memory_order_relaxed);
+    if (!seen && (hasSignal(in_l, frames) || (in_r.data != in_l.data && hasSignal(in_r, frames)))) {
+        context->signal_seen.store(true, std::memory_order_relaxed);
+        seen = true;
     }
 
     const bool in_interleaved = in_l.stride == 2 && in_r.data == in_l.data + 1;
@@ -269,16 +290,12 @@ OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* inp
     const bool in_planar = in_l.stride == 1 && in_r.stride == 1;
     const bool out_planar = out_r.data && out_l.stride == 1 && out_r.stride == 1;
 
-    // DspKernel's process methods are real-time safe by contract, but their declarations carry no
-    // [[clang::nonblocking]], so only these call sites are exempt from the effect analysis.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wfunction-effects"
     if (in_interleaved && out_interleaved) {
         context->dsp->processInterleaved(in_l.data, out_l.data, frames);
     } else if (in_planar && out_planar) {
         context->dsp->processPlanar(in_l.data, in_r.data, out_l.data, out_r.data, frames);
     } else {
-        // Mixed layouts, multichannel interleaved output or a mono device.
+        // Mixed layouts, multichannel interleaved output, or a mono device.
         for (uint32_t done = 0; done < frames;) {
             const uint32_t remaining = frames - done;
             const uint32_t chunk = remaining < kScratchFrames ? remaining : kScratchFrames;
@@ -300,7 +317,27 @@ OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* inp
             done += chunk;
         }
     }
-#pragma clang diagnostic pop
+
+    // Copy matching extra channels (3+) dry so multichannel DACs pass surround/aux cleanly.
+    const uint32_t shared_channels = in_channels < out_channels ? in_channels : out_channels;
+    for (uint32_t ch = 2; ch < shared_channels; ++ch) {
+        const Channel src = channelInList(input, context->tap_buffer, ch);
+        const Channel dst = channelInList(output, 0, ch);
+        if (!src.data || !dst.data) continue;
+        uint32_t copy_frames = frames;
+        if (src.frames < copy_frames) copy_frames = src.frames;
+        if (dst.frames < copy_frames) copy_frames = dst.frames;
+        if (copy_frames == 0) continue;
+
+        if (!seen && hasSignal(src, copy_frames)) {
+            context->signal_seen.store(true, std::memory_order_relaxed);
+            seen = true;
+        }
+        for (uint32_t i = 0; i < copy_frames; ++i) {
+            const float sample = src.data[i * src.stride];
+            dst.data[i * dst.stride] = __builtin_isfinite(sample) ? sample : 0.0f;
+        }
+    }
     return noErr;
 }
 
@@ -318,6 +355,12 @@ enum class Phase {
     Failed,   // last build failed; the watchdog retries
     Blocked,  // only a device change can fix it
     Asleep,   // torn down until the system wakes
+};
+
+enum class TapSignal {
+    Waiting,       // no non-zero tap samples observed yet
+    Active,        // non-zero tap audio observed
+    SilentWarned,  // warned about missing System Audio Recording grant
 };
 
 struct BuildResult {
@@ -360,11 +403,11 @@ struct EqEngine {
 
     // Guards the non-real-time side of the DSP kernel.
     mutable std::mutex dsp_mutex;
-    mutable eqrs::DspKernel dsp{kFallbackSampleRate};
+    mutable DspKernel dsp{DspKernel::kDefaultSampleRate};
     EqParams params = eq_params_default_flat();
     mutable std::chrono::steady_clock::time_point peaks_read_at{};
-    mutable float input_peak = kFloorDbfs;
-    mutable float output_peak = kFloorDbfs;
+    mutable float input_peak = DspKernel::kMeterFloorDbfs;
+    mutable float output_peak = DspKernel::kMeterFloorDbfs;
     mutable bool clipped = false;
 
     mutable std::mutex metrics_mutex;
@@ -381,6 +424,7 @@ struct EqEngine {
     AudioDeviceIOProcID proc = nullptr;
     AudioObjectID target = kAudioObjectUnknown;
     NSString* target_uid = nil;
+    NSString* notified_uid = nil;
     double built_rate = 0.0;
 
     AudioObjectPropertyListenerBlock default_listener = nil;
@@ -391,15 +435,17 @@ struct EqEngine {
     id wake_observer = nil;
     dispatch_source_t watchdog = nil;
 
-    // Bumped to cancel scheduled rebuilds and debounced device changes.
+    // Bumped to cancel scheduled rebuilds and debounced HAL notifications.
     uint64_t rebuild_generation = 0;
     uint64_t device_generation = 0;
+    uint64_t rate_generation = 0;
 
     // Watchdog observations of the current build.
     struct Health {
         uint64_t callbacks = 0;
         int stalled_ticks = 0;
-        int silent_ticks = 0;  // kSilentTapTicks once the silent tap has been reported
+        int silent_ticks = 0;
+        TapSignal signal = TapSignal::Waiting;
     } health;
 
     // Exponential backoff between watchdog interventions, in ticks.
@@ -444,10 +490,9 @@ struct EqEngine {
         {
             std::lock_guard<std::mutex> lock(metrics_mutex);
             snapshot.status = status;
-            const bool is_error = status == EQ_STATUS_ERROR || status == EQ_STATUS_NO_PERMISSION;
-            if (is_error) {
+            if (status == EQ_STATUS_ERROR || status == EQ_STATUS_NO_PERMISSION) {
                 std::snprintf(snapshot.last_error, sizeof(snapshot.last_error), "%s", message.c_str());
-            } else if (status == EQ_STATUS_RUNNING) {
+            } else if (status == EQ_STATUS_RUNNING || status == EQ_STATUS_STOPPED) {
                 snapshot.last_error[0] = '\0';
             }
         }
@@ -461,7 +506,7 @@ struct EqEngine {
         const std::string text = message;
         const auto cancelled = destroyed;
         dispatch_async(notify, ^{
-            if (!cancelled->load()) callback(status, text.c_str(), context);
+            if (!cancelled->load(std::memory_order_acquire)) callback(status, text.c_str(), context);
         });
     }
 
@@ -472,7 +517,7 @@ struct EqEngine {
         const EqDeviceInfo copy = info;
         const auto cancelled = destroyed;
         dispatch_async(notify, ^{
-            if (!cancelled->load()) callback(&copy, context);
+            if (!cancelled->load(std::memory_order_acquire)) callback(&copy, context);
         });
     }
 
@@ -500,15 +545,18 @@ struct EqEngine {
         if (output == kAudioObjectUnknown || !fillDeviceInfo(output, device)) {
             return failure("No usable default output device", Phase::Blocked);
         }
-        NSString* output_uid = getString(output, kAudioDevicePropertyDeviceUID);
-        NSString* output_name = getString(output, kAudioObjectPropertyName) ?: output_uid;
+        NSString* output_uid = [NSString stringWithUTF8String:device.uid];
+        if (!output_uid || output_uid.length == 0) {
+            return failure("Default output device has an unreadable UID", Phase::Blocked);
+        }
         target = output;
         target_uid = output_uid;
         {
             std::lock_guard<std::mutex> lock(metrics_mutex);
-            copyString(output_uid, snapshot.active_device_uid, sizeof(snapshot.active_device_uid));
-            copyString(output_name, snapshot.active_device_name, sizeof(snapshot.active_device_name));
+            std::memcpy(snapshot.active_device_uid, device.uid, sizeof(snapshot.active_device_uid));
+            std::memcpy(snapshot.active_device_name, device.name, sizeof(snapshot.active_device_name));
         }
+
         const AudioObjectID self = ownProcessObject(output);
         if (self == kAudioObjectUnknown) {
             return failure("Core Audio has no process object for Contour; refusing to create a tap that includes itself");
@@ -552,18 +600,23 @@ struct EqEngine {
 
         // The aggregate publishes its streams asynchronously. Sub-device inputs come first,
         // tap streams are appended after them.
-        const size_t hardware_inputs =
+        const size_t hardware_input_streams =
             getObjectList(output, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput).size();
+        const uint32_t hardware_input_buffers = streamShape(output, kAudioObjectPropertyScopeInput).buffers;
         size_t input_streams = 0;
+        bool streams_ready = false;
         for (int attempt = 0; attempt < 400; ++attempt) {
             input_streams =
                 getObjectList(aggregate, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput).size();
-            if (input_streams > hardware_inputs && channelCount(aggregate, kAudioObjectPropertyScopeOutput) > 0) {
+            if (input_streams > hardware_input_streams &&
+                streamShape(aggregate, kAudioObjectPropertyScopeInput).buffers > hardware_input_buffers &&
+                streamShape(aggregate, kAudioObjectPropertyScopeOutput).channels > 0) {
+                streams_ready = true;
                 break;
             }
             usleep(5000);
         }
-        if (input_streams <= hardware_inputs || channelCount(aggregate, kAudioObjectPropertyScopeOutput) == 0) {
+        if (!streams_ready) {
             return failure("The aggregate device did not publish its tap and output streams");
         }
 
@@ -571,31 +624,39 @@ struct EqEngine {
 
         double rate = 0.0;
         if (!getValue(aggregate, kAudioDevicePropertyNominalSampleRate, rate) || rate <= 0.0) {
-            rate = device.sample_rate > 0.0 ? device.sample_rate : kFallbackSampleRate;
+            rate = device.sample_rate > 0.0 ? device.sample_rate : DspKernel::kDefaultSampleRate;
         }
-        built_rate = device.sample_rate;
+        built_rate = device.sample_rate > 0.0 ? device.sample_rate : rate;
         {
             std::lock_guard<std::mutex> lock(dsp_mutex);
             dsp.reset(rate);
             dsp.setParams(params);
+            peaks_read_at = {};
+            input_peak = DspKernel::kMeterFloorDbfs;
+            output_peak = DspKernel::kMeterFloorDbfs;
+            clipped = false;
         }
 
-        io.tap_buffer = static_cast<uint32_t>(hardware_inputs);
-        io.signal_seen.store(false);
+        io.tap_buffer = hardware_input_buffers;
+        io.signal_seen.store(false, std::memory_order_relaxed);
 
         status = AudioDeviceCreateIOProcID(aggregate, ioProc, &io, &proc);
         if (status != noErr || !proc) {
             proc = nullptr;
             return osFailure("Registering the IOProc", status);
         }
-        if (hardware_inputs > 0) disableHardwareInputs(input_streams, hardware_inputs);
+        if (hardware_input_streams > 0) disableHardwareInputs(input_streams, hardware_input_streams);
         addRateListener(output);
 
         status = AudioDeviceStart(aggregate, proc);
         if (status != noErr) return osFailure("Starting the aggregate device", status);
 
         updateLatency(rate);
-        health = {.callbacks = io.callbacks.load()};
+        health = {.callbacks = io.callbacks.load(std::memory_order_relaxed)};
+        if (notified_uid && ![notified_uid isEqualToString:output_uid]) {
+            emitDeviceChange(device);
+        }
+        notified_uid = output_uid;
         return {Phase::Live, EQ_STATUS_RUNNING, std::string("Running on ") + device.name};
     }
 
@@ -651,6 +712,7 @@ struct EqEngine {
 
     // Idempotent. Order matters: stop IO (unmutes other processes), then destroy outward.
     void teardownAudio() {
+        ++rate_generation;
         removeRateListener();
         if (proc && aggregate != kAudioObjectUnknown) {
             AudioDeviceStop(aggregate, proc);
@@ -712,23 +774,30 @@ struct EqEngine {
         const auto token = live;
         dispatch_after(after(kDeviceDebounceMs), control, ^{
             EqEngine* engine = token->engine;
-            if (!engine || generation != engine->device_generation || engine->phase == Phase::Idle) return;
+            if (!engine || generation != engine->device_generation ||
+                engine->phase == Phase::Idle || engine->phase == Phase::Asleep) {
+                return;
+            }
             const AudioObjectID device = defaultOutputDevice();
             NSString* uid = getString(device, kAudioDevicePropertyDeviceUID);
             const bool same = device == engine->target && uid && [uid isEqualToString:engine->target_uid ?: @""];
             if (same && engine->phase == Phase::Live) return;
             EqDeviceInfo info{};
-            if (fillDeviceInfo(device, info)) engine->emitDeviceChange(info);
+            if (fillDeviceInfo(device, info)) {
+                engine->notified_uid = [NSString stringWithUTF8String:info.uid];
+                engine->emitDeviceChange(info);
+            }
             engine->backoff.retry_limit = 1;
             engine->rebuild("Default output device changed");
         });
     }
 
     void sampleRateChanged() {
+        const uint64_t generation = ++rate_generation;
         const auto token = live;
         dispatch_after(after(kDeviceDebounceMs), control, ^{
             EqEngine* engine = token->engine;
-            if (!engine || engine->phase != Phase::Live) return;
+            if (!engine || generation != engine->rate_generation || engine->phase != Phase::Live) return;
             double rate = 0.0;
             if (!getValue(engine->target, kAudioDevicePropertyNominalSampleRate, rate)) return;
             if (std::abs(rate - engine->built_rate) > 0.5) engine->rebuild("Output sample rate changed");
@@ -771,7 +840,7 @@ struct EqEngine {
         // With tap auto-start the IOProc may legitimately idle until some process plays audio,
         // so a stall only counts while another process is playing to the tapped device.
         const bool playing = otherProcessPlaysTo(target);
-        const uint64_t callbacks = io.callbacks.load();
+        const uint64_t callbacks = io.callbacks.load(std::memory_order_relaxed);
         if (callbacks != health.callbacks) {
             health.callbacks = callbacks;
             health.stalled_ticks = 0;
@@ -792,16 +861,20 @@ struct EqEngine {
 
     // Without the System Audio Recording grant the tap can run and deliver only zeros.
     void checkForSilentTap(bool playing) {
-        const bool reported = health.silent_ticks == kSilentTapTicks;
-        if (io.signal_seen.load()) {
-            if (reported) {
-                health.silent_ticks = 0;
-                std::lock_guard<std::mutex> lock(metrics_mutex);
-                snapshot.last_error[0] = '\0';
+        if (io.signal_seen.load(std::memory_order_relaxed)) {
+            if (health.signal == TapSignal::SilentWarned) {
+                {
+                    std::lock_guard<std::mutex> lock(metrics_mutex);
+                    snapshot.last_error[0] = '\0';
+                }
+                emitStatus(EQ_STATUS_RUNNING, "Tap signal active");
             }
+            health.signal = TapSignal::Active;
+            health.silent_ticks = 0;
             return;
         }
-        if (!playing || reported || ++health.silent_ticks < kSilentTapTicks) return;
+        if (!playing || health.signal == TapSignal::SilentWarned || ++health.silent_ticks < kSilentTapTicks) return;
+        health.signal = TapSignal::SilentWarned;
         const char* warning =
             "Tap is delivering only silence while audio plays; check the System Audio Recording permission";
         {
@@ -813,52 +886,49 @@ struct EqEngine {
 
     // ---- listeners ---------------------------------------------------------
 
+    void installListener(AudioObjectID object, AudioObjectPropertySelector selector,
+                         AudioObjectPropertyListenerBlock __strong& slot, dispatch_block_t handler) {
+        if (slot) return;
+        slot = ^(UInt32, const AudioObjectPropertyAddress*) {
+            handler();
+        };
+        const auto addr = address(selector);
+        AudioObjectAddPropertyListenerBlock(object, &addr, control, slot);
+    }
+
+    void removeListener(AudioObjectID object, AudioObjectPropertySelector selector,
+                        AudioObjectPropertyListenerBlock __strong& slot) {
+        if (!slot) return;
+        const auto addr = address(selector);
+        AudioObjectRemovePropertyListenerBlock(object, &addr, control, slot);
+        slot = nil;
+    }
+
     void addSystemListeners() {
         const auto token = live;
-        if (!default_listener) {
-            default_listener = ^(UInt32, const AudioObjectPropertyAddress*) {
-                if (token->engine) token->engine->defaultDeviceChanged();
-            };
-            const auto addr = address(kAudioHardwarePropertyDefaultOutputDevice);
-            AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &addr, control, default_listener);
-        }
-        if (!restart_listener) {
-            restart_listener = ^(UInt32, const AudioObjectPropertyAddress*) {
-                if (token->engine) token->engine->serviceRestarted();
-            };
-            const auto addr = address(kAudioHardwarePropertyServiceRestarted);
-            AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &addr, control, restart_listener);
-        }
+        installListener(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, default_listener, ^{
+            if (token->engine) token->engine->defaultDeviceChanged();
+        });
+        installListener(kAudioObjectSystemObject, kAudioHardwarePropertyServiceRestarted, restart_listener, ^{
+            if (token->engine) token->engine->serviceRestarted();
+        });
     }
 
     void removeSystemListeners() {
-        if (default_listener) {
-            const auto addr = address(kAudioHardwarePropertyDefaultOutputDevice);
-            AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &addr, control, default_listener);
-            default_listener = nil;
-        }
-        if (restart_listener) {
-            const auto addr = address(kAudioHardwarePropertyServiceRestarted);
-            AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &addr, control, restart_listener);
-            restart_listener = nil;
-        }
+        removeListener(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, default_listener);
+        removeListener(kAudioObjectSystemObject, kAudioHardwarePropertyServiceRestarted, restart_listener);
     }
 
     void addRateListener(AudioObjectID device) {
         const auto token = live;
-        rate_listener = ^(UInt32, const AudioObjectPropertyAddress*) {
-            if (token->engine) token->engine->sampleRateChanged();
-        };
         rate_listener_device = device;
-        const auto addr = address(kAudioDevicePropertyNominalSampleRate);
-        AudioObjectAddPropertyListenerBlock(device, &addr, control, rate_listener);
+        installListener(device, kAudioDevicePropertyNominalSampleRate, rate_listener, ^{
+            if (token->engine) token->engine->sampleRateChanged();
+        });
     }
 
     void removeRateListener() {
-        if (!rate_listener) return;
-        const auto addr = address(kAudioDevicePropertyNominalSampleRate);
-        AudioObjectRemovePropertyListenerBlock(rate_listener_device, &addr, control, rate_listener);
-        rate_listener = nil;
+        removeListener(rate_listener_device, kAudioDevicePropertyNominalSampleRate, rate_listener);
         rate_listener_device = kAudioObjectUnknown;
     }
 
@@ -866,12 +936,14 @@ struct EqEngine {
     void addPowerObservers() {
         if (sleep_observer) return;
         const auto token = live;
+        const auto cancelled = destroyed;
         dispatch_queue_t queue = control;
         NSNotificationCenter* center = NSWorkspace.sharedWorkspace.notificationCenter;
         sleep_observer = [center addObserverForName:NSWorkspaceWillSleepNotification
                                              object:nil
                                               queue:nil
                                          usingBlock:^(NSNotification*) {
+                                             if (cancelled->load(std::memory_order_acquire)) return;
                                              dispatch_sync(queue, ^{
                                                  if (token->engine) token->engine->willSleep();
                                              });
@@ -880,6 +952,7 @@ struct EqEngine {
                                             object:nil
                                              queue:nil
                                         usingBlock:^(NSNotification*) {
+                                            if (cancelled->load(std::memory_order_acquire)) return;
                                             dispatch_async(queue, ^{
                                                 if (token->engine) token->engine->didWake();
                                             });
@@ -912,6 +985,7 @@ struct EqEngine {
     }
 
     bool start(uint32_t frames) {
+        if (!live->engine) return false;
         stop();
         target_frames = frames ? frames : kDefaultBufferFrames;
         addSystemListeners();
@@ -932,6 +1006,8 @@ struct EqEngine {
         phase = Phase::Idle;
         ++rebuild_generation;
         ++device_generation;
+        ++rate_generation;
+        notified_uid = nil;
         backoff = {};
         stopWatchdog();
         removePowerObservers();
@@ -953,14 +1029,14 @@ extern "C" {
 
 EqEngine* eq_engine_create(void) {
     @autoreleasepool {
-        return new EqEngine();
+        return new (std::nothrow) EqEngine();
     }
 }
 
 void eq_engine_destroy(EqEngine* engine) {
     if (!engine) return;
     @autoreleasepool {
-        engine->destroyed->store(true);
+        engine->destroyed->store(true, std::memory_order_release);
         engine->onControl(^{
             engine->stop();
             engine->live->engine = nullptr;
@@ -1005,7 +1081,7 @@ void eq_engine_set_buffer_frames(EqEngine* engine, uint32_t target_buffer_frames
     const uint32_t frames = target_buffer_frames ? target_buffer_frames : kDefaultBufferFrames;
     engine->onControl(^{
         @autoreleasepool {
-            if (engine->target_frames == frames) return;
+            if (!engine->live->engine || engine->target_frames == frames) return;
             engine->target_frames = frames;
             engine->rebuild("Buffer size changed");
         }
@@ -1015,8 +1091,8 @@ void eq_engine_set_buffer_frames(EqEngine* engine, uint32_t target_buffer_frames
 void eq_engine_get_metrics(const EqEngine* engine, EqMetrics* out_metrics) {
     if (!out_metrics) return;
     std::memset(out_metrics, 0, sizeof(*out_metrics));
-    out_metrics->input_peak_dbfs = kFloorDbfs;
-    out_metrics->output_peak_dbfs = kFloorDbfs;
+    out_metrics->input_peak_dbfs = DspKernel::kMeterFloorDbfs;
+    out_metrics->output_peak_dbfs = DspKernel::kMeterFloorDbfs;
     if (!engine) return;
     {
         std::lock_guard<std::mutex> lock(engine->metrics_mutex);
@@ -1032,14 +1108,15 @@ void eq_engine_get_metrics(const EqEngine* engine, EqMetrics* out_metrics) {
     }
     const bool running = out_metrics->status == EQ_STATUS_RUNNING;
     out_metrics->effective_preamp_db = engine->dsp.effectivePreampDb();
-    out_metrics->input_peak_dbfs = running ? engine->input_peak : kFloorDbfs;
-    out_metrics->output_peak_dbfs = running ? engine->output_peak : kFloorDbfs;
+    out_metrics->input_peak_dbfs = running ? engine->input_peak : DspKernel::kMeterFloorDbfs;
+    out_metrics->output_peak_dbfs = running ? engine->output_peak : DspKernel::kMeterFloorDbfs;
     out_metrics->clipping_prevented = running && engine->clipped;
 }
 
 void eq_engine_set_device_change_callback(EqEngine* engine, EqDeviceChangeCallback cb, void* ctx) {
     if (!engine) return;
     engine->onControl(^{
+        if (!engine->live->engine) return;
         engine->device_callback = cb;
         engine->device_context = ctx;
     });
@@ -1048,6 +1125,7 @@ void eq_engine_set_device_change_callback(EqEngine* engine, EqDeviceChangeCallba
 void eq_engine_set_status_change_callback(EqEngine* engine, EqStatusChangeCallback cb, void* ctx) {
     if (!engine) return;
     engine->onControl(^{
+        if (!engine->live->engine) return;
         engine->status_callback = cb;
         engine->status_context = ctx;
     });

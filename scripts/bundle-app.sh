@@ -51,16 +51,20 @@ plutil -lint "$APP/Contents/Info.plist"
 
 # SHA-1 hashes of the usable (not revoked or expired) Apple Development certificates.
 valid_identities() {
-    security find-identity -v -p codesigning |
-        awk '/"Apple Development:/ && !/CSSMERR/ { print $2 }'
+    security find-identity -v -p codesigning 2>/dev/null |
+        awk '/"Apple Development:/ && !/CSSMERR/ { print $2 }' || true
 }
 
 IDENTITY="${CONTOUR_SIGN_IDENTITY:-}"
 if [[ -z "$IDENTITY" ]]; then
     AVAILABLE="$(valid_identities)"
-    if [[ -f "$IDENTITY_FILE" ]] && grep -qxF "$(<"$IDENTITY_FILE")" <<<"$AVAILABLE"; then
-        IDENTITY="$(<"$IDENTITY_FILE")"
-    else
+    if [[ -s "$IDENTITY_FILE" ]]; then
+        SAVED_IDENTITY="$(tr -d '[:space:]' < "$IDENTITY_FILE")"
+        if [[ -n "$SAVED_IDENTITY" ]] && grep -qxF "$SAVED_IDENTITY" <<<"$AVAILABLE"; then
+            IDENTITY="$SAVED_IDENTITY"
+        fi
+    fi
+    if [[ -z "$IDENTITY" ]]; then
         IDENTITY="${AVAILABLE%%$'\n'*}"
     fi
 fi
@@ -78,11 +82,12 @@ if [[ -n "$IDENTITY" && "$IDENTITY" != "-" ]]; then
 </dict>
 </plist>
 PLIST
-    codesign --force --deep --options runtime --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$APP"
+    plutil -lint "$ENTITLEMENTS"
+    codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$APP"
     printf '%s\n' "$IDENTITY" > "$IDENTITY_FILE"
 else
     echo "warning: no Apple Development identity; signing ad hoc, so macOS asks for audio permission again after each rebuild" >&2
-    codesign --force --deep --sign - "$APP"
+    codesign --force --sign - "$APP"
 fi
 
 codesign --verify --deep --strict "$APP"

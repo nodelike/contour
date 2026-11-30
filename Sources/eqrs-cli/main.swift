@@ -2,28 +2,70 @@ import Foundation
 import EQCoreC
 
 let usage = """
+    Contour — ultra-low-latency 10-band system-wide EQ CLI
+
     Usage: eqrs-cli [options]
 
-      --list-devices              List output devices and exit
-      --preset s15|flat           EQ preset (default: s15)
-      --buffer 64|128|256         IO buffer size in frames (default: 64)
-      --mode clean|punch|manual   Headroom mode (default: clean)
-      --duration <seconds>        Stop automatically after this long
-      -h, --help                  Show this help
+      --list-devices                List output devices and exit
+      --preset flat|bass-boost|warm EQ preset (default: flat)
+      --buffer 64|128|256           IO buffer size in frames (default: 64)
+      --mode clean|punch|manual     Headroom mode (default: clean)
+      --duration <seconds>          Stop automatically after this long
+      -h, --help                    Show this help
 
-    Ctrl+C stops the engine and releases the system audio tap.
+    Ctrl+C stops Contour and releases the system audio tap.
     """
+
+enum Preset: String {
+    case flat
+    case bassBoost = "bass-boost"
+    case warm
+
+    func makeParams(mode: EqHeadroomMode) -> EqParams {
+        var params = eq_params_default_flat()
+        params.headroom_mode = mode
+        let gains: [Float]
+        switch self {
+        case .flat:
+            return params
+        case .bassBoost:
+            gains = [5.0, 4.5, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        case .warm:
+            gains = [2.5, 3.0, 2.0, 1.0, 0.0, -0.5, -1.0, -1.5, -2.0, -2.0]
+        }
+        precondition(gains.count == Int(EQ_NUM_BANDS))
+        withUnsafeMutableBytes(of: &params.gains_db) { raw in
+            let buffer = raw.bindMemory(to: Float.self)
+            for i in 0..<Int(EQ_NUM_BANDS) { buffer[i] = gains[i] }
+        }
+        return params
+    }
+}
+
+enum HeadroomArg: String {
+    case clean
+    case punch
+    case manual
+
+    var cValue: EqHeadroomMode {
+        switch self {
+        case .clean: return EQ_HEADROOM_CLEAN
+        case .punch: return EQ_HEADROOM_PUNCH
+        case .manual: return EQ_HEADROOM_MANUAL
+        }
+    }
+}
 
 struct Options {
     var listDevices = false
-    var preset = "s15"
+    var preset: Preset = .flat
     var buffer: UInt32 = 64
-    var mode = EQ_HEADROOM_CLEAN
+    var mode: HeadroomArg = .clean
     var duration: Double?
 }
 
 func fail(_ message: String, code: Int32 = 2) -> Never {
-    FileHandle.standardError.write(Data("eqrs-cli: \(message)\n".utf8))
+    FileHandle.standardError.write(Data("Contour: \(message)\n".utf8))
     exit(code)
 }
 
@@ -41,8 +83,10 @@ func parseOptions(_ arguments: [String]) -> Options {
         case "--list-devices":
             options.listDevices = true
         case "--preset":
-            let preset = value(for: argument)
-            guard ["s15", "flat"].contains(preset) else { fail("unknown preset '\(preset)'") }
+            let raw = value(for: argument)
+            guard let preset = Preset(rawValue: raw) else {
+                fail("unknown preset '\(raw)' (expected flat, bass-boost, or warm)")
+            }
             options.preset = preset
         case "--buffer":
             let text = value(for: argument)
@@ -51,13 +95,11 @@ func parseOptions(_ arguments: [String]) -> Options {
             }
             options.buffer = frames
         case "--mode":
-            let mode = value(for: argument)
-            switch mode {
-            case "clean": options.mode = EQ_HEADROOM_CLEAN
-            case "punch": options.mode = EQ_HEADROOM_PUNCH
-            case "manual": options.mode = EQ_HEADROOM_MANUAL
-            default: fail("unknown mode '\(mode)'")
+            let raw = value(for: argument)
+            guard let mode = HeadroomArg(rawValue: raw) else {
+                fail("unknown mode '\(raw)' (expected clean, punch, or manual)")
             }
+            options.mode = mode
         case "--duration":
             let text = value(for: argument)
             guard let seconds = Double(text), seconds.isFinite, seconds > 0 else {
@@ -99,9 +141,12 @@ func listDevices() {
         var tags = ""
         if hasDefault && device.device_id == current.device_id { tags += " [DEFAULT]" }
         if device.is_virtual { tags += " [VIRTUAL]" }
+        let rate = device.sample_rate.isFinite && device.sample_rate >= 0
+            ? Int(device.sample_rate.rounded())
+            : 0
         print("  \(string(fromCArray: device.name))\(tags)")
         print("    id: \(device.device_id)  transport: \(transportName(device.transport_type))  "
-            + "rate: \(Int(device.sample_rate)) Hz  channels: \(device.channels)")
+            + "rate: \(rate) Hz  channels: \(device.channels)")
         print("    uid: \(string(fromCArray: device.uid))")
     }
 }
@@ -138,10 +183,9 @@ if options.listDevices {
     exit(0)
 }
 
-guard let engine = eq_engine_create() else { fail("could not create the engine", code: 1) }
+guard let engine = eq_engine_create() else { fail("could not create the audio engine", code: 1) }
 
-var params = options.preset == "flat" ? eq_params_default_flat() : eq_params_default_s15_ap6()
-params.headroom_mode = options.mode
+var params = options.preset.makeParams(mode: options.mode.cValue)
 eq_engine_set_params(engine, &params)
 
 let interactive = isatty(STDOUT_FILENO) != 0
@@ -149,7 +193,7 @@ let interactive = isatty(STDOUT_FILENO) != 0
 func shutdown(_ reason: String) -> Never {
     eq_engine_stop(engine)
     eq_engine_destroy(engine)
-    print("\(interactive ? "\n" : "")\(reason): engine stopped, system audio tap released.")
+    print("\(interactive ? "\n" : "")\(reason): Contour stopped, system audio tap released.")
     exit(0)
 }
 
@@ -172,7 +216,7 @@ eq_engine_set_device_change_callback(engine, { device, _ in
     FileHandle.standardError.write(Data("\n[device] default output is now \(string(fromCArray: device.name))\n".utf8))
 }, nil)
 
-print("Starting: preset \(options.preset), buffer \(options.buffer) frames. Press Ctrl+C to stop.")
+print("Contour: starting (preset \(options.preset.rawValue), mode \(options.mode.rawValue), buffer \(options.buffer) frames). Press Ctrl+C to stop.")
 guard eq_engine_start(engine, options.buffer) else {
     var metrics = EqMetrics()
     eq_engine_get_metrics(engine, &metrics)

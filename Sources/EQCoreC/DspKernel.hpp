@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <mutex>
 
-namespace eqrs {
+namespace contour {
 
 // Stereo 10-band peaking EQ.
 //
@@ -24,6 +24,9 @@ namespace eqrs {
 // and only the newest is applied.
 class DspKernel {
 public:
+    static constexpr double kDefaultSampleRate = 48000.0;
+    static constexpr float kMeterFloorDbfs = -120.0f;
+
     explicit DspKernel(double sample_rate);
 
     // Adopts a new sample rate; the next process call starts from silent filter state.
@@ -154,12 +157,12 @@ private:
     static_assert(std::atomic<bool>::is_always_lock_free);
 };
 
-} // namespace eqrs
+} // namespace contour
 
 // The opaque C handle is the kernel itself, so C++ audio callbacks can call the
 // nonblocking-checked process methods on it directly.
-struct EqDsp : eqrs::DspKernel {
-    using eqrs::DspKernel::DspKernel;
+struct EqDsp : contour::DspKernel {
+    using contour::DspKernel::DspKernel;
 };
 
 #endif // EQ_DSP_KERNEL_HPP
