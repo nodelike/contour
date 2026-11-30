@@ -118,8 +118,6 @@ public final class AudioController: ObservableObject {
     /// Combined filter response in dB, aligned with the 10 fader columns.
     @Published public private(set) var responseCurve: [Float] = []
     @Published public private(set) var isPopoverVisible = false
-    /// Name of a physical AP6 output, when one is connected alongside a virtual route.
-    @Published public private(set) var preferredPhysicalDeviceName: String?
     @Published private var dismissedVirtualDeviceUIDs: Set<String> = []
 
     @Published public var isBypassed: Bool {
@@ -354,7 +352,6 @@ public final class AudioController: ObservableObject {
         if device.sampleRate > 0 {
             curveSampleRate = device.sampleRate
         }
-        preferredPhysicalDeviceName = device.isVirtualRoute ? physicalAP6Name() : nil
 
         if isNewOutput {
             activeProfile = profileStore.profileForDevice(uid: device.uid, name: device.name)
@@ -362,17 +359,6 @@ public final class AudioController: ObservableObject {
         } else {
             refreshResponseCurve()
         }
-    }
-
-    private func physicalAP6Name() -> String? {
-        var infos = [EqDeviceInfo](repeating: EqDeviceInfo(), count: 32)
-        let found = infos.withUnsafeMutableBufferPointer { buffer in
-            eq_engine_list_output_devices(buffer.baseAddress, buffer.count)
-        }
-        return infos.prefix(min(found, infos.count))
-            .map(OutputDevice.init)
-            .first { !$0.isVirtualRoute && $0.name.localizedCaseInsensitiveContains("AP6") }?
-            .name
     }
 
     // MARK: - Editing the active profile

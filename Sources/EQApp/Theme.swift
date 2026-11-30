@@ -18,9 +18,7 @@ enum Theme {
 
     /// Primary violet accent (`#a277ff`).
     static let acc = color(0xA277FF)
-    /// Strength of a tinted fill behind an active control.
     static let dimOpacity = 0.10
-    /// Strength of a tinted border.
     static let lineOpacity = 0.30
     static let accDim = acc.opacity(dimOpacity)
     static let accLine = acc.opacity(lineOpacity)

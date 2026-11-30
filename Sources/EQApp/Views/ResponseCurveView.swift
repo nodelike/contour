@@ -49,7 +49,6 @@ struct ResponseCurveView: View {
             }
 
             let tint = isActive ? Theme.acc : Theme.inkMuted
-            let fill = tint.opacity(Theme.dimOpacity)
             var area = curve
             area.addLine(to: CGPoint(x: size.width, y: midY))
             area.addLine(to: CGPoint(x: 0, y: midY))

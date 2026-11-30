@@ -230,8 +230,6 @@ public final class ProfileStore: ObservableObject {
             deviceBindings = document.deviceBindings.filter { uid, profileID in
                 !uid.isEmpty && seenIDs.contains(profileID)
             }
-            profiles = loaded
-            deviceBindings = document.deviceBindings
         } catch {
             preserveUnreadableFile()
         }
@@ -251,13 +249,6 @@ public final class ProfileStore: ObservableObject {
     }
 
     // MARK: - Helpers
-
-    /// Returns the stored built-in, re-adding its factory version if it was deleted.
-    private func restoredBuiltIn(_ factory: EQProfile) -> EQProfile {
-        if let existing = profile(id: factory.id) { return existing }
-        profiles.insert(factory, at: 0)
-        return factory
-    }
 
     private func uniqueName(for proposed: String, fallback: String, excluding id: UUID? = nil) -> String {
         let trimmed = proposed.trimmingCharacters(in: .whitespacesAndNewlines)
