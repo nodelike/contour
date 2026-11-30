@@ -32,7 +32,7 @@ extension View {
                         ProfilePickerView(
                             controller: controller,
                             overlay: overlay,
-                            maxListHeight: proxy.size.height - trigger.maxY - 4 - Theme.padding
+                            maxListHeight: Double(proxy.size.height - trigger.maxY) - 4 - Theme.padding
                                 - ProfilePickerView.chromeHeight
                         )
                         .frame(width: width)

@@ -470,7 +470,7 @@ private struct PreampFaderView: View {
 
     @State private var isHovered = false
     /// Unrounded position of the drag in progress, so slow Option drags move smoothly below 0.1 dB.
-    @State private var drag: (valueDb: Float, x: Double)?
+    @State private var drag: (valueDb: Float, x: CGFloat)?
 
     var body: some View {
         GeometryReader { proxy in
@@ -507,7 +507,7 @@ private struct PreampFaderView: View {
         }
     }
 
-    private func dragGesture(travel: Double) -> some Gesture {
+    private func dragGesture(travel: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { gesture in
                 guard travel > 0 else { return }
