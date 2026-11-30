@@ -1,7 +1,7 @@
 import EQAppCore
 import SwiftUI
 
-/// Aura Noir — the single source of truth for Contour's palette, typography, and shared chrome.
+/// Aura Noir — the single source of truth for ContourEQ's palette, typography, and shared chrome.
 enum Theme {
     /// Popover surface (`#0f0f13`).
     static let bg = color(0x0F0F13)

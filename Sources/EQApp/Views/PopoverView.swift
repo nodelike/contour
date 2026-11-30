@@ -5,6 +5,7 @@ struct PopoverView: View {
     static let size = CGSize(width: 520, height: 480)
 
     @ObservedObject var controller: AudioController
+    @ObservedObject var updateController: UpdateController
     @State private var overlay: PopoverOverlay?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -31,7 +32,11 @@ struct PopoverView: View {
                 OverlayContainerView(dismiss: dismissOverlay) {
                     switch panel {
                     case .settings:
-                        SettingsPanelView(controller: controller, dismiss: dismissOverlay)
+                        SettingsPanelView(
+                            controller: controller,
+                            updateController: updateController,
+                            dismiss: dismissOverlay
+                        )
                     case .newProfile:
                         ProfileNameView(title: "New Profile", actionTitle: "Create", dismiss: dismissOverlay) {
                             controller.createProfile(named: $0)

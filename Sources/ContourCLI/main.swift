@@ -7,9 +7,9 @@ private let bufferNames = BufferFrames.allCases.map { "\($0.rawValue)" }.joined(
 private let modeNames = HeadroomMode.allCases.map(\.rawValue).joined(separator: "|")
 
 private let usage = """
-    Contour — ultra-low-latency 10-band system-wide EQ CLI
+    ContourEQ — ultra-low-latency 10-band system-wide EQ CLI
 
-    Usage: contour-cli [options]
+    Usage: contoureq-cli [options]
 
       --list-devices                List output devices and exit
       --json                        Output device list as JSON (with --list-devices)
@@ -20,7 +20,7 @@ private let usage = """
       --duration <seconds>          Stop automatically after this long
       -h, --help                    Show this help
 
-    Ctrl+C stops Contour and releases the system audio tap.
+    Ctrl+C stops ContourEQ and releases the system audio tap.
     """
 
 private struct Options {
@@ -42,7 +42,7 @@ private struct DeviceListEntry: Encodable {
 }
 
 private func fail(_ message: String, code: Int32 = 2) -> Never {
-    FileHandle.standardError.write(Data("Contour: \(message)\n".utf8))
+    FileHandle.standardError.write(Data("ContourEQ: \(message)\n".utf8))
     exit(code)
 }
 
@@ -195,7 +195,7 @@ private func runDiagnosticSession(_ options: Options) -> Never {
     let shutdown: @Sendable (String) -> Never = { reason in
         eq_engine_stop(engine.raw)
         eq_engine_destroy(engine.raw)
-        print("\(interactive ? "\n" : "")\(reason): Contour stopped, system audio tap released.")
+        print("\(interactive ? "\n" : "")\(reason): ContourEQ stopped, system audio tap released.")
         exit(0)
     }
 
@@ -222,7 +222,7 @@ private func runDiagnosticSession(_ options: Options) -> Never {
         return false
     }, nil)
 
-    print("Contour: starting (preset \(options.preset.id), mode \(options.mode.rawValue), buffer \(options.buffer.rawValue) frames). Press Ctrl+C to stop.")
+    print("ContourEQ: starting (preset \(options.preset.id), mode \(options.mode.rawValue), buffer \(options.buffer.rawValue) frames). Press Ctrl+C to stop.")
     guard eq_engine_start(engine.raw, UInt32(options.buffer.rawValue)) else {
         var metrics = EqMetrics()
         eq_engine_get_metrics(engine.raw, &metrics)

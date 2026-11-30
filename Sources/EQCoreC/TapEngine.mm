@@ -39,7 +39,7 @@
 
 namespace {
 
-using contour::DspKernel;
+using contoureq::DspKernel;
 
 constexpr uint32_t kDefaultBufferFrames = 64;
 constexpr uint32_t kScratchFrames = 4096;
@@ -51,7 +51,7 @@ constexpr int kStallTicks = 2;
 constexpr int kMaxBackoffTicks = 32;
 constexpr int kSilentTapTicks = 3;
 constexpr auto kPeakCacheWindow = std::chrono::milliseconds(25);
-NSString* const kAggregateUIDPrefix = @"com.nodelike.contour.agg.";
+NSString* const kAggregateUIDPrefix = @"com.nodelike.contoureq.agg.";
 
 // ---------------------------------------------------------------------------
 // HAL property helpers (never called from the IO thread)
@@ -365,7 +365,7 @@ BuildResult osFailure(const char* what, OSStatus status) {
     if (status == kAudioDevicePermissionsError || status == kAudioHardwareIllegalOperationError) {
         return {Phase::Blocked, EQ_STATUS_NO_PERMISSION,
                 std::string(what) + " was refused (" + describeStatus(status) +
-                    "). Allow Contour under System Settings > Privacy & Security > Screen & System Audio Recording."};
+                    "). Allow ContourEQ under System Settings > Privacy & Security > Screen & System Audio Recording."};
     }
     return failure(std::string(what) + " failed: " + describeStatus(status));
 }
@@ -450,8 +450,8 @@ struct EqEngine {
     EqEngine() {
         dispatch_queue_attr_t attr =
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
-        control = dispatch_queue_create("com.nodelike.contour.engine.control", attr);
-        notify = dispatch_queue_create("com.nodelike.contour.engine.notify", attr);
+        control = dispatch_queue_create("com.nodelike.contoureq.engine.control", attr);
+        notify = dispatch_queue_create("com.nodelike.contoureq.engine.notify", attr);
         dispatch_queue_set_specific(control, &control_key, this, nullptr);
         dispatch_queue_set_specific(notify, &notify_key, this, nullptr);
         live = std::make_shared<Liveness>(Liveness{this});
@@ -576,13 +576,13 @@ struct EqEngine {
 
         const AudioObjectID self = ownProcessObject(output);
         if (self == kAudioObjectUnknown) {
-            return failure("Core Audio has no process object for Contour; refusing to create a tap that includes itself");
+            return failure("Core Audio has no process object for ContourEQ; refusing to create a tap that includes itself");
         }
 
         CATapDescription* description = [[CATapDescription alloc] initExcludingProcesses:@[ @(self) ]
                                                                            andDeviceUID:output_uid
                                                                              withStream:0];
-        description.name = @"Contour Process Tap";
+        description.name = @"ContourEQ Process Tap";
         description.muteBehavior = CATapMutedWhenTapped;
         description.privateTap = YES;
 
@@ -594,7 +594,7 @@ struct EqEngine {
 
         NSDictionary* composition = @{
             @(kAudioAggregateDeviceUIDKey) : [kAggregateUIDPrefix stringByAppendingString:NSUUID.UUID.UUIDString],
-            @(kAudioAggregateDeviceNameKey) : @"Contour Private Aggregate",
+            @(kAudioAggregateDeviceNameKey) : @"ContourEQ Private Aggregate",
             @(kAudioAggregateDeviceIsPrivateKey) : @YES,
             @(kAudioAggregateDeviceIsStackedKey) : @NO,
             @(kAudioAggregateDeviceMainSubDeviceKey) : output_uid,
@@ -694,7 +694,7 @@ struct EqEngine {
         const auto addr = propAddress(kAudioDevicePropertyIOProcStreamUsage, kAudioObjectPropertyScopeInput);
         const OSStatus status =
             AudioObjectSetPropertyData(aggregate, &addr, 0, nullptr, static_cast<UInt32>(size), usage);
-        if (status != noErr) NSLog(@"Contour: could not disable hardware input streams: %d", static_cast<int>(status));
+        if (status != noErr) NSLog(@"ContourEQ: could not disable hardware input streams: %d", static_cast<int>(status));
     }
 
     void updateLatency(double rate) {

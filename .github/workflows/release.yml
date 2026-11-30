@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.0)'
+        required: true
+        type: string
+      build_number:
+        description: 'Monotonic CFBundleVersion (defaults to github.run_number)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Sign, Notarize & Publish Release
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version & build number
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD: ${{ inputs.build_number }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION="${REF_NAME#v}"
+          fi
+          BUILD_NUMBER="${INPUT_BUILD:-$RUN_NUMBER}"
+
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "error: invalid release version '$VERSION'" >&2
+            exit 1
+          fi
+          if [[ ! "$BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "error: build_number must be numeric, got '$BUILD_NUMBER'" >&2
+            exit 1
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "Releasing ContourEQ v${VERSION} (build ${BUILD_NUMBER})"
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Import Developer ID certificate into ephemeral keychain
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/contoureq-release.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          P12_PATH="$RUNNER_TEMP/developer-id.p12"
+
+          printf '%s' "$APPLE_DEVELOPER_ID_P12_BASE64" | base64 --decode > "$P12_PATH"
+          chmod 600 "$P12_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          rm -f "$P12_PATH"
+
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+      - name: Build & sign ContourEQ.app (Developer ID)
+        env:
+          CONTOUREQ_SIGN_MODE: developer-id
+          CONTOUREQ_VERSION: ${{ steps.meta.outputs.version }}
+          CONTOUREQ_BUILD: ${{ steps.meta.outputs.build_number }}
+        run: ./scripts/bundle-app.sh
+
+      - name: Notarize, staple & package DMG + Sparkle ZIP
+        env:
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          CONTOUREQ_SIGN_MODE: developer-id
+          CONTOUREQ_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          NOTARY_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
+          printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY_PATH"
+          chmod 600 "$NOTARY_KEY_PATH"
+          echo "NOTARY_KEY_PATH=$NOTARY_KEY_PATH" >> "$GITHUB_ENV"
+
+          APPLE_NOTARY_KEY_PATH="$NOTARY_KEY_PATH" ./scripts/notarize.sh
+
+      - name: Generate EdDSA-signed Sparkle appcast.xml
+        env:
+          SPARKLE_PRIVATE_ED_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          SPARKLE_TOOLS_DIR="$RUNNER_TEMP/sparkle-tools"
+          APPCAST_STAGE="$RUNNER_TEMP/appcast-stage"
+          ED_KEY_FILE="$RUNNER_TEMP/sparkle-ed-private.key"
+
+          mkdir -p "$SPARKLE_TOOLS_DIR" "$APPCAST_STAGE"
+          curl -fsSL "https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-2.10.1.tar.xz" \
+            -o "$SPARKLE_TOOLS_DIR/Sparkle-2.10.1.tar.xz"
+          tar -xJf "$SPARKLE_TOOLS_DIR/Sparkle-2.10.1.tar.xz" -C "$SPARKLE_TOOLS_DIR"
+
+          cp "build/ContourEQ-${VERSION}.zip" "$APPCAST_STAGE/"
+
+          printf '%s' "$SPARKLE_PRIVATE_ED_KEY" > "$ED_KEY_FILE"
+          chmod 600 "$ED_KEY_FILE"
+          echo "ED_KEY_FILE=$ED_KEY_FILE" >> "$GITHUB_ENV"
+
+          "$SPARKLE_TOOLS_DIR/bin/generate_appcast" \
+            --ed-key-file "$ED_KEY_FILE" \
+            --download-url-prefix "https://github.com/nodelike/contoureq/releases/download/${TAG}/" \
+            "$APPCAST_STAGE"
+
+          cp "$APPCAST_STAGE/appcast.xml" build/appcast.xml
+          grep -q "sparkle:edSignature" build/appcast.xml
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          ASSETS=(
+            "build/ContourEQ-${VERSION}.dmg"
+            "build/ContourEQ-${VERSION}.zip"
+            "build/appcast.xml"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "ContourEQ ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Clean up ephemeral secrets & keychain
+        if: always()
+        run: |
+          rm -f "${NOTARY_KEY_PATH:-}" "${ED_KEY_FILE:-}" "$RUNNER_TEMP/developer-id.p12"
+          rm -rf "$RUNNER_TEMP/sparkle-tools" "$RUNNER_TEMP/appcast-stage"
+          if [[ -n "${KEYCHAIN_PATH:-}" && -f "${KEYCHAIN_PATH:-}" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi

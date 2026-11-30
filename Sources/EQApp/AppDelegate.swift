@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let controller = AudioController()
+    private let updateController = UpdateController()
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
     private var bypassObservation: AnyCancellable?
@@ -30,7 +31,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: - Setup
 
     private func configurePopover() {
-        let host = NSHostingController(rootView: PopoverView(controller: controller))
+        let host = NSHostingController(
+            rootView: PopoverView(controller: controller, updateController: updateController)
+        )
         host.sizingOptions = []
         popover.contentViewController = host
         popover.contentSize = PopoverView.size
@@ -42,8 +45,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func configureStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "slider.vertical.3", accessibilityDescription: "Contour")
-            button.toolTip = "Contour"
+            button.image = NSImage(systemSymbolName: "slider.vertical.3", accessibilityDescription: "ContourEQ")
+            button.toolTip = "ContourEQ"
             button.target = self
             button.action = #selector(statusItemClicked)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -73,7 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Accessory apps show no menu bar, but inline text fields still need standard editing shortcuts.
     private static func makeMainMenu() -> NSMenu {
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Quit Contour", action: #selector(NSApplication.terminate), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit ContourEQ", action: #selector(NSApplication.terminate), keyEquivalent: "q")
 
         let editMenu = NSMenu(title: "Edit")
         editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
@@ -120,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func showContextMenu() {
         popover.performClose(nil)
         let menu = NSMenu()
+        menu.autoenablesItems = false
 
         let power = NSMenuItem(title: "EQ Enabled", action: #selector(toggleEQ), keyEquivalent: "")
         power.target = self
@@ -142,7 +146,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         menu.addItem(profilesItem)
 
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit Contour", action: #selector(NSApplication.terminate), keyEquivalent: "q"))
+        let checkUpdates = NSMenuItem(
+            title: "Check for Updates…",
+            action: #selector(checkForUpdates),
+            keyEquivalent: ""
+        )
+        checkUpdates.target = self
+        checkUpdates.isEnabled = updateController.canCheckForUpdates
+        menu.addItem(checkUpdates)
+
+        menu.addItem(NSMenuItem(title: "Quit ContourEQ", action: #selector(NSApplication.terminate), keyEquivalent: "q"))
 
         // Attaching the menu only for this click keeps left-click free for the popover.
         statusItem?.menu = menu
@@ -165,5 +178,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @objc private func switchProfile(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         controller.selectProfile(id: id)
+    }
+
+    @objc private func checkForUpdates() {
+        updateController.checkForUpdates()
     }
 }

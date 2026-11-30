@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <mutex>
 
-namespace contour {
+namespace contoureq {
 
 // Stereo 10-band peaking EQ.
 //
@@ -191,12 +191,12 @@ private:
     static_assert(std::atomic<bool>::is_always_lock_free);
 };
 
-} // namespace contour
+} // namespace contoureq
 
 // The opaque C handle is the kernel itself, so C++ audio callbacks can call the
 // nonblocking-checked process methods on it directly.
-struct EqDsp : contour::DspKernel {
-    using contour::DspKernel::DspKernel;
+struct EqDsp : contoureq::DspKernel {
+    using contoureq::DspKernel::DspKernel;
 };
 
 #endif // EQ_DSP_KERNEL_HPP

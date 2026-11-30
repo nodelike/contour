@@ -49,14 +49,15 @@ struct OverlayContainerView<Content: View>: View {
 
 struct SettingsPanelView: View {
     @ObservedObject var controller: AudioController
+    @ObservedObject var updateController: UpdateController
     let dismiss: () -> Void
 
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Contour Settings")
+                Text("ContourEQ Settings")
                     .font(.headline)
                 Spacer()
                 Button("Done", action: dismiss)
@@ -104,6 +105,35 @@ struct SettingsPanelView: View {
                 }
             }
 
+            Divider()
+                .overlay(Theme.line)
+
+            SettingRowView(title: "Automatic checks") {
+                Toggle("Automatic checks", isOn: $updateController.automaticallyChecksForUpdates)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .disabled(!updateController.isAvailable)
+            }
+
+            HStack(spacing: 8) {
+                Text(updateController.versionDescription)
+                    .font(Theme.readout)
+                    .foregroundStyle(Theme.inkMuted)
+                    .lineLimit(1)
+                Spacer()
+                Button("Check for Updates…", action: updateController.checkForUpdates)
+                    .buttonStyle(ChipButtonStyle())
+                    .disabled(!updateController.canCheckForUpdates)
+                    .opacity(updateController.canCheckForUpdates ? 1 : 0.45)
+                    .help(
+                        updateController.isAvailable
+                            ? "Check for a newer version of ContourEQ"
+                            : "Updates are only available in bundled ContourEQ.app builds"
+                    )
+            }
+            .frame(minHeight: 24)
+
             if let problem {
                 Text(problem)
                     .font(Theme.label)
@@ -118,7 +148,7 @@ struct SettingsPanelView: View {
                         .buttonStyle(ChipButtonStyle())
                 }
                 Spacer()
-                Button("Quit Contour", systemImage: "power") {
+                Button("Quit ContourEQ", systemImage: "power") {
                     NSApplication.shared.terminate(nil)
                 }
                 .buttonStyle(ChipButtonStyle())

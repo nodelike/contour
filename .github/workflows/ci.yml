@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Test & Bundle (macOS 15)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Swift toolchain info
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Build (strict concurrency)
+        run: swift build -Xswiftc -strict-concurrency=complete
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Bundle ContourEQ.app (ad-hoc)
+        env:
+          CONTOUREQ_SIGN_MODE: adhoc
+          CONTOUREQ_VERSION: 0.0.0-ci
+          CONTOUREQ_BUILD: ${{ github.run_number }}
+        run: ./scripts/bundle-app.sh
+
+      - name: Verify bundle structure, Sparkle embedding & codesign
+        run: |
+          test -x build/ContourEQ.app/Contents/MacOS/ContourEQ
+          test -f build/ContourEQ.app/Contents/Info.plist
+          test -d build/ContourEQ.app/Contents/Frameworks/Sparkle.framework
+          plutil -lint build/ContourEQ.app/Contents/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' build/ContourEQ.app/Contents/Info.plist)" = "com.nodelike.contoureq"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' build/ContourEQ.app/Contents/Info.plist)"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' build/ContourEQ.app/Contents/Info.plist)"
+          otool -L build/ContourEQ.app/Contents/MacOS/ContourEQ | grep -F "@rpath/Sparkle.framework"
+          otool -l build/ContourEQ.app/Contents/MacOS/ContourEQ | grep -A2 "cmd LC_RPATH" | grep -F "@executable_path/../Frameworks"
+          codesign --verify --deep --strict --verbose=2 build/ContourEQ.app

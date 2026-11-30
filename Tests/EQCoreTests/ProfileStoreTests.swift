@@ -13,8 +13,8 @@ final class ProfileStoreTests: XCTestCase {
 
     override func setUp() async throws {
         directory = FileManager.default.temporaryDirectory
-            .appending(path: "contour-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
-        defaultsSuiteName = "com.nodelike.contour.tests.\(UUID().uuidString)"
+            .appending(path: "contoureq-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defaultsSuiteName = "com.nodelike.contoureq.tests.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: defaultsSuiteName)
     }
 
@@ -90,19 +90,99 @@ final class ProfileStoreTests: XCTestCase {
         let home = URL(filePath: "/Users/example", directoryHint: .isDirectory)
 
         let fallback = ProfileStore.defaultFileURL(environment: [:], homeDirectory: home)
-        XCTAssertEqual(fallback.path(percentEncoded: false), "/Users/example/.config/contour/profiles.json")
+        XCTAssertEqual(fallback.path(percentEncoded: false), "/Users/example/.config/contoureq/profiles.json")
+        let legacyFallback = ProfileStore.legacyFileURL(environment: [:], homeDirectory: home)
+        XCTAssertEqual(legacyFallback.path(percentEncoded: false), "/Users/example/.config/contour/profiles.json")
 
         let xdg = ProfileStore.defaultFileURL(
             environment: ["XDG_CONFIG_HOME": "/tmp/custom-xdg"],
             homeDirectory: home
         )
-        XCTAssertEqual(xdg.path(percentEncoded: false), "/tmp/custom-xdg/contour/profiles.json")
+        XCTAssertEqual(xdg.path(percentEncoded: false), "/tmp/custom-xdg/contoureq/profiles.json")
+        let legacyXdg = ProfileStore.legacyFileURL(
+            environment: ["XDG_CONFIG_HOME": "/tmp/custom-xdg"],
+            homeDirectory: home
+        )
+        XCTAssertEqual(legacyXdg.path(percentEncoded: false), "/tmp/custom-xdg/contour/profiles.json")
 
         let blankXdg = ProfileStore.defaultFileURL(
             environment: ["XDG_CONFIG_HOME": "   "],
             homeDirectory: home
         )
-        XCTAssertEqual(blankXdg.path(percentEncoded: false), "/Users/example/.config/contour/profiles.json")
+        XCTAssertEqual(blankXdg.path(percentEncoded: false), "/Users/example/.config/contoureq/profiles.json")
+    }
+
+    func testMigratesLegacyContourConfigWhenNewConfigDoesNotExist() throws {
+        let legacyURL = directory.appending(path: "contour/profiles.json", directoryHint: .notDirectory)
+        let newURL = directory.appending(path: "contoureq/profiles.json", directoryHint: .notDirectory)
+
+        try FileManager.default.createDirectory(
+            at: legacyURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let legacyJSON = """
+        {
+          "version": 1,
+          "profiles": [
+            { "id": "legacy-dac", "name": "Legacy DAC", "gainsDb": [4, 3, 1, 0, 0, 0, 0, 1, 2, 1], "headroomMode": "punch" }
+          ],
+          "deviceBindings": { "uid:legacy": "legacy-dac" },
+          "deviceNameBindings": { "USB DAC": "legacy-dac" }
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: legacyURL, options: .atomic)
+
+        let store = ProfileStore(
+            fileURL: newURL,
+            legacyFileURL: legacyURL,
+            saveDelay: .zero,
+            watchForChanges: false
+        )
+
+        XCTAssertNil(store.persistenceError)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newURL.path(percentEncoded: false)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyURL.path(percentEncoded: false)))
+        let migrated = try XCTUnwrap(store.profile(id: "legacy-dac"))
+        XCTAssertEqual(migrated.name, "Legacy DAC")
+        XCTAssertEqual(migrated.gainsDb[0], 4)
+        XCTAssertEqual(migrated.headroomMode, .punch)
+        XCTAssertEqual(store.deviceBindings["uid:legacy"], "legacy-dac")
+        XCTAssertEqual(store.deviceNameBindings["USB DAC"], "legacy-dac")
+    }
+
+    func testMigrationDoesNotOverwriteExistingContourEQConfig() throws {
+        let legacyURL = directory.appending(path: "contour/profiles.json", directoryHint: .notDirectory)
+        let newURL = directory.appending(path: "contoureq/profiles.json", directoryHint: .notDirectory)
+
+        try FileManager.default.createDirectory(
+            at: legacyURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: newURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("""
+        {
+          "profiles": [{ "id": "from-legacy", "name": "From Legacy", "gainsDb": [9] }]
+        }
+        """.utf8).write(to: legacyURL, options: .atomic)
+        try Data("""
+        {
+          "profiles": [{ "id": "from-new", "name": "From New", "gainsDb": [2] }]
+        }
+        """.utf8).write(to: newURL, options: .atomic)
+
+        let store = ProfileStore(
+            fileURL: newURL,
+            legacyFileURL: legacyURL,
+            saveDelay: .zero,
+            watchForChanges: false
+        )
+
+        XCTAssertNil(store.persistenceError)
+        XCTAssertNotNil(store.profile(id: "from-new"))
+        XCTAssertNil(store.profile(id: "from-legacy"))
     }
 
     func testUnseenDevicesStartOnFlatWithoutCreatingClutter() {

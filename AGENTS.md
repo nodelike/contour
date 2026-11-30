@@ -1,6 +1,6 @@
-# Contour — Engineering & Codecraft Rules
+# ContourEQ — Engineering & Codecraft Rules
 
-Contour is a macOS-only, ultra-low-latency 10-band system-wide equalizer built with a C++20 real-time DSP + Core Audio Process Tap core and a native SwiftUI menu-bar UI.
+ContourEQ is a macOS-only, ultra-low-latency 10-band system-wide equalizer built with a C++20 real-time DSP + Core Audio Process Tap core and a native SwiftUI menu-bar UI.
 
 ## Architecture & One-Way Dependencies
 
@@ -9,14 +9,14 @@ EQCoreC (C++20 DSP + ObjC++ Core Audio Process Tap, C ABI in include/eq_core.h)
    ▲
 EQAppCore (Swift: ProfileStore + AudioController)
    ▲
-EQApp (SwiftUI menu-bar views + AppDelegate)
+EQApp (SwiftUI menu-bar views + AppDelegate + Sparkle 2 updates)
 ```
 
 - **One place per fact:** `Sources/EQCoreC/include/eq_core.h` is the single source of truth for band count (`EQ_NUM_BANDS`), center frequencies (`EQ_BAND_FREQUENCIES`), gain bounds (`EQ_MIN_GAIN_DB`..`EQ_MAX_GAIN_DB`), default bandwidth, and status/headroom enums. Never duplicate these constants in Swift or C++ implementation files.
 - **Wrong is unrepresentable:** Use typed enums (`HeadroomMode`, `EngineStatus`, `BufferFrames`), validated 10-band gain values, and parse C structs at the `EQAppCore` edge. Never pass stringly-typed modes/statuses deep into views or DSP.
-- **Dependencies point one way:** `EQApp` views talk only to `AudioController`; they never touch CoreAudio, C pointers, or filesystem IO. `DspKernel` knows nothing about CoreAudio or UI.
+- **Dependencies point one way:** `EQApp` views talk only to `AudioController` (and `UpdateController` for Sparkle updates); they never touch CoreAudio, C pointers, or filesystem IO. `EQCoreC` and `EQAppCore` remain strictly Sparkle-free. `DspKernel` knows nothing about CoreAudio or UI.
 - **Every line earns its place:** No `utils/` folders, no forwarding wrappers, no dead "for later" stubs, no virtual HAL driver or `AVAudioEngine` code.
-- **One name, true text:** The app and package are **Contour** (`com.nodelike.contour`). Never fake latency or peak metrics.
+- **One name, true text:** The app and package are **ContourEQ** (`com.nodelike.contoureq`). Never fake latency or peak metrics.
 
 ## Real-Time Audio Safety (Non-Negotiable)
 

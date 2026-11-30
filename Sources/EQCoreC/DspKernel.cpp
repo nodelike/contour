@@ -10,7 +10,7 @@
 #include <xmmintrin.h>
 #endif
 
-namespace contour {
+namespace contoureq {
 namespace {
 
 constexpr double kPi = std::numbers::pi;
@@ -686,7 +686,7 @@ void DspKernel::computeMagnitudeCurve(
     }
 }
 
-} // namespace contour
+} // namespace contoureq
 
 extern "C" {
 
@@ -707,7 +707,7 @@ void eq_dsp_reset(EqDsp* dsp, double sample_rate) { if (dsp) dsp->reset(sample_r
 void eq_dsp_set_params(EqDsp* dsp, const EqParams* params) { if (dsp && params) dsp->setParams(*params); }
 
 float eq_dsp_compute_cascade_peak_db(const float gains_db[EQ_NUM_BANDS], float bandwidth_oct, double sample_rate) {
-    return gains_db ? contour::DspKernel::computeCascadePeakDb(gains_db, bandwidth_oct, sample_rate) : 0.0f;
+    return gains_db ? contoureq::DspKernel::computeCascadePeakDb(gains_db, bandwidth_oct, sample_rate) : 0.0f;
 }
 
 void eq_dsp_compute_magnitude_curve(
@@ -718,7 +718,7 @@ void eq_dsp_compute_magnitude_curve(
     size_t count
 ) {
     if (!params || !freqs_hz || !out_db) return;
-    contour::DspKernel::computeMagnitudeCurve(*params, sample_rate, freqs_hz, out_db, count);
+    contoureq::DspKernel::computeMagnitudeCurve(*params, sample_rate, freqs_hz, out_db, count);
 }
 
 void eq_dsp_process_interleaved(EqDsp* dsp, const float* in_lr, float* out_lr, uint32_t frames) {
@@ -758,7 +758,7 @@ void eq_dsp_get_band_levels(const EqDsp* dsp, float out_levels_dbfs[EQ_NUM_BANDS
     if (dsp) {
         dsp->getBandLevels(out_levels_dbfs);
     } else {
-        std::fill_n(out_levels_dbfs, EQ_NUM_BANDS, contour::DspKernel::kMeterFloorDbfs);
+        std::fill_n(out_levels_dbfs, EQ_NUM_BANDS, contoureq::DspKernel::kMeterFloorDbfs);
     }
 }
 

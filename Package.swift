@@ -2,14 +2,17 @@
 import PackageDescription
 
 let package = Package(
-    name: "Contour",
+    name: "ContourEQ",
     platforms: [
         .macOS(.v15)
     ],
     products: [
-        .executable(name: "Contour", targets: ["EQApp"]),
-        .executable(name: "contour-cli", targets: ["ContourCLI"]),
+        .executable(name: "ContourEQ", targets: ["EQApp"]),
+        .executable(name: "contoureq-cli", targets: ["ContourCLI"]),
         .library(name: "EQAppCore", targets: ["EQAppCore"]),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
     ],
     targets: [
         .target(
@@ -36,7 +39,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "EQApp",
-            dependencies: ["EQAppCore"],
+            dependencies: [
+                "EQAppCore",
+                .product(name: "Sparkle", package: "Sparkle"),
+            ],
             path: "Sources/EQApp",
             swiftSettings: [
                 .swiftLanguageMode(.v5)

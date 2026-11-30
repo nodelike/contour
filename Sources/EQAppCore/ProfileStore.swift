@@ -111,7 +111,7 @@ private final class ConfigFileWatcher: @unchecked Sendable {
     }
 
     private let fileURL: URL
-    private let queue = DispatchQueue(label: "com.nodelike.contour.config-watcher", qos: .utility)
+    private let queue = DispatchQueue(label: "com.nodelike.contoureq.config-watcher", qos: .utility)
     private let onEvent: @Sendable () -> Void
 
     private var directorySource: (any DispatchSourceFileSystemObject)?
@@ -288,8 +288,10 @@ private final class ConfigFileWatcher: @unchecked Sendable {
 }
 
 /// Owns every EQ profile and per-output-device binding, persisting them atomically as JSON at
-/// `~/.config/contour/profiles.json` (honoring `XDG_CONFIG_HOME`) with live hot-reload.
+/// `~/.config/contoureq/profiles.json` (honoring `XDG_CONFIG_HOME`) with live hot-reload.
 ///
+/// Automatically migrates legacy `~/.config/contour/profiles.json` on first launch when no
+/// ContourEQ config exists yet.
 /// Bindings resolve by exact CoreAudio `DeviceUID` (`deviceBindings`) first, then case-insensitive
 /// device name / substring (`deviceNameBindings`), defaulting unseen outputs to **Flat**.
 /// Structural edits persist immediately; continuous fader drags are debounced. Call `flush()` before exit.
@@ -313,7 +315,7 @@ public final class ProfileStore: ObservableObject {
     private var hasUnsavedChanges = false
     /// Prevents overwriting an existing file that couldn't be read or backed up on startup.
     private var isWritingBlocked = false
-    /// Tracks the last JSON bytes written or loaded so Contour's own saves never trigger reload loops.
+    /// Tracks the last JSON bytes written or loaded so ContourEQ's own saves never trigger reload loops.
     private var lastSyncedData: Data?
     private var watcher: ConfigFileWatcher?
 
@@ -325,20 +327,34 @@ public final class ProfileStore: ObservableObject {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> URL {
-        if let xdg = environment["XDG_CONFIG_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !xdg.isEmpty {
-            return URL(filePath: xdg, directoryHint: .isDirectory)
-                .appending(path: "contour", directoryHint: .isDirectory)
-                .appending(path: "profiles.json", directoryHint: .notDirectory)
-        }
-        return homeDirectory
-            .appending(path: ".config", directoryHint: .isDirectory)
+        configBaseURL(environment: environment, homeDirectory: homeDirectory)
+            .appending(path: "contoureq", directoryHint: .isDirectory)
+            .appending(path: "profiles.json", directoryHint: .notDirectory)
+    }
+
+    public nonisolated static func legacyFileURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        configBaseURL(environment: environment, homeDirectory: homeDirectory)
             .appending(path: "contour", directoryHint: .isDirectory)
             .appending(path: "profiles.json", directoryHint: .notDirectory)
     }
 
+    private nonisolated static func configBaseURL(
+        environment: [String: String],
+        homeDirectory: URL
+    ) -> URL {
+        if let xdg = environment["XDG_CONFIG_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !xdg.isEmpty {
+            return URL(filePath: xdg, directoryHint: .isDirectory)
+        }
+        return homeDirectory.appending(path: ".config", directoryHint: .isDirectory)
+    }
+
     public init(
         fileURL: URL = ProfileStore.defaultFileURL,
+        legacyFileURL: URL? = nil,
         saveDelay: Duration = .milliseconds(400),
         reloadDebounce: Duration = .milliseconds(100),
         watchForChanges: Bool = true
@@ -349,6 +365,15 @@ public final class ProfileStore: ObservableObject {
         profiles = EQProfile.builtIns
         deviceBindings = [:]
         deviceNameBindings = [:]
+
+        let effectiveLegacyURL: URL? = if let legacyFileURL {
+            legacyFileURL
+        } else if fileURL.standardizedFileURL == Self.defaultFileURL.standardizedFileURL {
+            Self.legacyFileURL()
+        } else {
+            nil
+        }
+        migrateLegacyFileIfNeeded(from: effectiveLegacyURL)
         loadInitial()
 
         if watchForChanges {
@@ -544,7 +569,7 @@ public final class ProfileStore: ObservableObject {
     private func reloadFromDiskIfChanged() {
         guard FileManager.default.fileExists(atPath: fileURL.path(percentEncoded: false)) else { return }
         guard let data = try? Data(contentsOf: fileURL) else { return }
-        // Ignore Contour's own saves and duplicate FS events for unchanged content.
+        // Ignore ContourEQ's own saves and duplicate FS events for unchanged content.
         guard data != lastSyncedData else { return }
 
         // Safely ignore half-written or malformed external JSON without clobbering the file.
@@ -566,6 +591,31 @@ public final class ProfileStore: ObservableObject {
         deviceBindings = parsed.deviceBindings
         deviceNameBindings = parsed.deviceNameBindings
         externalReloadPublisher.send()
+    }
+
+    /// One-time migration from legacy `~/.config/contour/profiles.json` when the new file doesn't exist yet.
+    private func migrateLegacyFileIfNeeded(from legacyURL: URL?) {
+        guard let legacyURL,
+              legacyURL.standardizedFileURL != fileURL.standardizedFileURL
+        else { return }
+
+        let fileManager = FileManager.default
+        let destinationPath = fileURL.path(percentEncoded: false)
+        let legacyPath = legacyURL.path(percentEncoded: false)
+        guard !fileManager.fileExists(atPath: destinationPath),
+              fileManager.fileExists(atPath: legacyPath)
+        else { return }
+
+        do {
+            let legacyData = try Data(contentsOf: legacyURL)
+            try fileManager.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try legacyData.write(to: fileURL, options: .atomic)
+        } catch {
+            persistenceError = "Couldn't migrate legacy profiles: \(error.localizedDescription)"
+        }
     }
 
     private func loadInitial() {
