@@ -29,6 +29,11 @@ public enum EngineStatus: Equatable, Sendable {
         }
     }
 
+    /// Whether the engine gave up and needs another start.
+    var hasFailed: Bool {
+        self == .noPermission || self == .error
+    }
+
     public var title: String {
         switch self {
         case .stopped: "Stopped"

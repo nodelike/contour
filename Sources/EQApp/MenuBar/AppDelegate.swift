@@ -9,11 +9,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
     private var bypassObservation: AnyCancellable?
+    private var signalSources: [any DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.make()
         configurePopover()
         configureStatusItem()
+        quitOnTerminationSignals()
         controller.start()
     }
 
@@ -50,6 +52,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         bypassObservation = controller.$isBypassed.sink { [weak self] bypassed in
             self?.statusItem?.button?.appearsDisabled = bypassed
+        }
+    }
+
+    /// Ctrl-C and `kill` quit through AppKit, so the engine still releases its process tap.
+    private func quitOnTerminationSignals() {
+        signalSources = [SIGINT, SIGTERM].map { number in
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler {
+                MainActor.assumeIsolated {
+                    NSApp.terminate(nil)
+                }
+            }
+            source.resume()
+            return source
         }
     }
 

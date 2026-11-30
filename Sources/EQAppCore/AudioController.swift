@@ -158,8 +158,8 @@ public final class AudioController: ObservableObject {
 
         if visible {
             refreshOutputDevice()
-            // Picks up a permission that was granted in System Settings since the last attempt.
-            if engineStatus == .noPermission {
+            // Retries a failed engine, picking up a permission granted since the last attempt.
+            if engineStatus.hasFailed {
                 restartEngine()
             }
             pollMetrics()
@@ -207,6 +207,10 @@ public final class AudioController: ObservableObject {
             curveSampleRate = metrics.sample_rate
             refreshResponseCurve()
         }
+        // A failed start leaves the engine deaf to device changes, so watch for a new output here.
+        if status.hasFailed, refreshOutputDevice() {
+            restartEngine()
+        }
     }
 
     // MARK: - Engine callbacks
@@ -233,10 +237,14 @@ public final class AudioController: ObservableObject {
 
     // MARK: - Output device
 
-    private func refreshOutputDevice() {
+    /// Reads the default output and returns whether it is now a different device.
+    @discardableResult
+    private func refreshOutputDevice() -> Bool {
         var info = EqDeviceInfo()
-        guard eq_engine_get_default_output_device(&info) else { return }
+        guard eq_engine_get_default_output_device(&info) else { return false }
+        let previousUID = currentDevice?.uid
         adopt(OutputDevice(info))
+        return currentDevice?.uid != previousUID
     }
 
     /// Switches to the device's bound profile whenever the active output changes.
