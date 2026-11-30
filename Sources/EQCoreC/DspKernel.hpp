@@ -26,12 +26,14 @@ class DspKernel {
 public:
     static constexpr double kDefaultSampleRate = 48000.0;
     static constexpr float kMeterFloorDbfs = -120.0f;
+    static constexpr float kBandMeterCeilingDbfs = 6.0f;
 
     explicit DspKernel(double sample_rate);
 
     // Adopts a new sample rate; the next process call starts from silent filter state.
     void reset(double sample_rate);
     void setParams(const EqParams& params);
+    void setBandMetering(bool enabled) noexcept;
 
     // Input and output may be the same buffers.
     void processInterleaved(const float* in_lr, float* out_lr, uint32_t frames) noexcept [[clang::nonblocking]];
@@ -47,6 +49,7 @@ public:
     float effectivePreampDb() const noexcept;
     // `out_clipped` reports whether the safety ceiling engaged since the previous call.
     void getPeaksAndReset(float* out_in_peak_dbfs, float* out_out_peak_dbfs, bool* out_clipped) noexcept;
+    void getBandLevels(float out_levels_dbfs[EQ_NUM_BANDS]) const noexcept;
 
     // Highest gain of the combined EQ curve, from 10 Hz to min(20 kHz, 0.48 * sample_rate).
     static float computeCascadePeakDb(const float gains_db[EQ_NUM_BANDS], float bandwidth_oct, double sample_rate) noexcept;
@@ -82,8 +85,23 @@ private:
         double preamp;  // linear
     };
 
+    struct AnalyzerBand {
+        double a1;
+        double a2;
+        double a3;
+        double k;
+        bool active;
+    };
+
+    struct AnalyzerConfig {
+        AnalyzerBand bands[EQ_NUM_BANDS];
+        double attack_coeff;
+        double release_coeff;
+    };
+
     struct Targets {
         Voicing voicing;
+        AnalyzerConfig analyzer;
         double wet;      // 0 = bypassed, 1 = processed
         double punch;    // amount of the punch soft clipper, 0 or 1
         double ceiling;  // amount of the safety ceiling, 0 or 1
@@ -97,6 +115,8 @@ private:
         double a2;
         double a3;
     };
+
+    static AnalyzerConfig designAnalyzer(double sample_rate) noexcept;
 
     // Control thread, with control_mutex_ held.
     void publishTargets();
@@ -115,7 +135,14 @@ private:
     void advanceRamp() noexcept [[clang::nonblocking]];
     void solveBands() noexcept [[clang::nonblocking]];
     void clearFilterState() noexcept [[clang::nonblocking]];
+    void clearAnalyzerState() noexcept [[clang::nonblocking]];
     void filterFrame(const double (&in)[kChannels], double (&out)[kChannels]) noexcept [[clang::nonblocking]];
+    void analyzeBlock(
+        const float* out_l,
+        const float* out_r,
+        size_t stride,
+        uint32_t frames
+    ) noexcept [[clang::nonblocking]];
 
     // Control-thread state. The mutex only serializes control callers; the audio thread never takes it.
     std::mutex control_mutex_;
@@ -144,12 +171,19 @@ private:
     double ceiling_mix_ = 0.0;
     double ic1_[EQ_NUM_BANDS][kChannels] = {};
     double ic2_[EQ_NUM_BANDS][kChannels] = {};
+    uint64_t seen_analyzer_epoch_ = 0;
+    double analyzer_ic1_[EQ_NUM_BANDS][kChannels] = {};
+    double analyzer_ic2_[EQ_NUM_BANDS][kChannels] = {};
+    double analyzer_env_[EQ_NUM_BANDS] = {};
 
     // Published to control threads.
     std::atomic<float> effective_preamp_db_{0.0f};
     std::atomic<float> input_peak_{0.0f};
     std::atomic<float> output_peak_{0.0f};
     std::atomic<bool> ceiling_engaged_{false};
+    std::atomic<bool> band_metering_enabled_{false};
+    std::atomic<uint64_t> analyzer_reset_epoch_{0};
+    std::atomic<float> band_levels_[EQ_NUM_BANDS] = {};
 
     static_assert(std::atomic<uint32_t>::is_always_lock_free);
     static_assert(std::atomic<uint64_t>::is_always_lock_free);

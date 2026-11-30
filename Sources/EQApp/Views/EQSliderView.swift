@@ -8,9 +8,11 @@ import SwiftUI
 struct EQSliderView: View {
     static let captionHeight: Double = 30
 
+    let bandIndex: Int
     let label: String
     let gainDb: Float
     let isActive: Bool
+    let telemetry: TelemetryModel
     let setGain: (Float) -> Void
 
     @State private var isHovered = false
@@ -19,11 +21,14 @@ struct EQSliderView: View {
     var body: some View {
         VStack(spacing: 4) {
             GeometryReader { proxy in
-                FaderTrackView(
-                    gainDb: gainDb,
-                    isActive: isActive,
-                    isHighlighted: isHovered || isDragging
-                )
+                ZStack {
+                    BandMeterView(bandIndex: bandIndex, telemetry: telemetry)
+                    FaderTrackView(
+                        gainDb: gainDb,
+                        isActive: isActive,
+                        isHighlighted: isHovered || isDragging
+                    )
+                }
                 .overlay {
                     FaderInputView(
                         gainDb: gainDb,
@@ -102,6 +107,105 @@ struct FaderScaleView: View {
         }
         // Matches the caption block under each fader.
         .padding(.bottom, EQSliderView.captionHeight + 4)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Per-band routed level meter
+
+/// Live routed per-band audio level rendered behind the fader groove and cap.
+/// Observes `TelemetryModel` in isolation so 30 Hz meter updates only redraw this bar.
+private struct BandMeterView: View {
+    private static let floorDb: Float = -60
+    private static let warnDb: Float = -6
+    private static let dangerDb: Float = -1
+    private static let barWidth: Double = 8
+    private static let haloWidth: Double = 12
+
+    let bandIndex: Int
+    @ObservedObject var telemetry: TelemetryModel
+
+    var body: some View {
+        let levels = telemetry.value.bandLevelsDbfs
+        let levelDb = levels.indices.contains(bandIndex) ? levels[bandIndex] : EngineTelemetry.silenceDb
+
+        Canvas { context, size in
+            guard levelDb.isFinite, levelDb > Self.floorDb else { return }
+
+            let top = FaderGeometry.y(
+                for: EQBands.gainRange.upperBound,
+                height: size.height,
+                thumbHeight: FaderTrackView.thumbSize.height
+            )
+            let bottom = FaderGeometry.y(
+                for: EQBands.gainRange.lowerBound,
+                height: size.height,
+                thumbHeight: FaderTrackView.thumbSize.height
+            )
+            let travel = max(bottom - top, 0)
+            guard travel > 0 else { return }
+
+            let normalized = Double(min(max((levelDb - Self.floorDb) / -Self.floorDb, 0), 1))
+            let barHeight = normalized * travel
+            guard barHeight >= 0.5 else { return }
+
+            let midX = size.width / 2
+            let barY = bottom - barHeight
+            let startPoint = CGPoint(x: midX, y: bottom)
+            let endPoint = CGPoint(x: midX, y: top)
+
+            // Soft Aura Noir glow halo behind the bar without Gaussian blur overhead.
+            let haloRect = CGRect(
+                x: midX - Self.haloWidth / 2,
+                y: barY,
+                width: Self.haloWidth,
+                height: barHeight
+            )
+            let haloGradient = Gradient(stops: [
+                .init(color: Theme.live.opacity(0.05), location: 0.0),
+                .init(color: Theme.live.opacity(0.10), location: 0.85),
+                .init(color: Theme.warn.opacity(0.14), location: 0.90),
+                .init(color: Theme.danger.opacity(0.18), location: 0.985),
+                .init(color: Theme.danger.opacity(0.22), location: 1.0),
+            ])
+            context.fill(
+                Path(roundedRect: haloRect, cornerRadius: min(Self.haloWidth / 2, barHeight / 2)),
+                with: .linearGradient(haloGradient, startPoint: startPoint, endPoint: endPoint)
+            )
+
+            // Primary rounded level bar anchored to -60 dBFS (bottom) -> 0 dBFS (top).
+            let barRect = CGRect(
+                x: midX - Self.barWidth / 2,
+                y: barY,
+                width: Self.barWidth,
+                height: barHeight
+            )
+            let barPath = Path(roundedRect: barRect, cornerRadius: min(Self.barWidth / 2, barHeight / 2))
+            let barGradient = Gradient(stops: [
+                .init(color: Theme.live.opacity(0.16), location: 0.0),
+                .init(color: Theme.live.opacity(0.26), location: 0.85),
+                .init(color: Theme.warn.opacity(0.36), location: 0.90),
+                .init(color: Theme.danger.opacity(0.46), location: 0.985),
+                .init(color: Theme.danger.opacity(0.52), location: 1.0),
+            ])
+            context.fill(
+                barPath,
+                with: .linearGradient(barGradient, startPoint: startPoint, endPoint: endPoint)
+            )
+
+            // Crisp top-edge crest matching the active dBFS zone.
+            let crestColor: Color = if levelDb >= Self.dangerDb {
+                Theme.danger
+            } else if levelDb >= Self.warnDb {
+                Theme.warn
+            } else {
+                Theme.live
+            }
+            context.clip(to: barPath)
+            let crest = CGRect(x: barRect.minX, y: barRect.minY, width: barRect.width, height: min(2, barHeight))
+            context.fill(Path(crest), with: .color(crestColor.opacity(0.55)))
+        }
+        .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 }

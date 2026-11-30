@@ -117,6 +117,18 @@ private final class Dsp: @unchecked Sendable {
         return (input, output, clipped)
     }
 
+    func setBandMetering(_ enabled: Bool) {
+        eq_dsp_set_band_metering(handle, enabled)
+    }
+
+    func bandLevels() -> [Float] {
+        var levels = [Float](repeating: .nan, count: bandCount)
+        levels.withUnsafeMutableBufferPointer { buffer in
+            eq_dsp_get_band_levels(handle, buffer.baseAddress)
+        }
+        return levels
+    }
+
     /// Runs the same signal through both channels and returns the left output.
     func run(_ input: [Float], block: Int = 256) -> [Float] {
         let result = runStereo(input, input, block: block)
@@ -730,6 +742,83 @@ final class DspKernelTests: XCTestCase {
         XCTAssertEqual(second.output, -120)
     }
 
+    func testBandMetering1kHzSineSelectsBand5() {
+        let sampleRate = 48000.0
+        let dsp = Dsp(sampleRate, eq_params_default_flat())
+        dsp.setBandMetering(true)
+
+        let tone = sine(1000, sampleRate, amplitude: linear(-6.0), count: Int(sampleRate * 0.5))
+        _ = dsp.run(tone, block: 128)
+        let levels = dsp.bandLevels()
+
+        XCTAssertEqual(levels.count, bandCount)
+        XCTAssertTrue(levels.allSatisfy(\.isFinite))
+        // Band 5 is 1 kHz; fast-attack/musical-release envelope tracks near -6 dBFS.
+        XCTAssertEqual(levels[5], -6.0, accuracy: 1.2)
+        // Distant bands (32 Hz, 64 Hz, 125 Hz, 8 kHz, 16 kHz) must be much lower than 1 kHz.
+        for distant in [0, 1, 2, 8, 9] {
+            XCTAssertLessThan(levels[distant], levels[5] - 15.0, "band \(distant) should reject 1 kHz")
+        }
+    }
+
+    func testBandMeteringReflectsManualBoostAt64Hz() {
+        let sampleRate = 48000.0
+        let tone = sine(64, sampleRate, amplitude: linear(-18.0), count: Int(sampleRate * 0.6))
+
+        let flatDsp = Dsp(sampleRate, bare(uniform(0)))
+        flatDsp.setBandMetering(true)
+        _ = flatDsp.run(tone, block: 128)
+        let flatBand1 = flatDsp.bandLevels()[1]
+
+        let boostedDsp = Dsp(sampleRate, bare(singleBand(1, 9.0)))
+        boostedDsp.setBandMetering(true)
+        _ = boostedDsp.run(tone, block: 128)
+        let boostedBand1 = boostedDsp.bandLevels()[1]
+
+        XCTAssertEqual(boostedBand1 - flatBand1, 9.0, accuracy: 1.0)
+    }
+
+    func testBandMeteringDisabledReportsSilenceAndTogglingOffClearsState() {
+        let sampleRate = 48000.0
+        let tone = sine(1000, sampleRate, amplitude: linear(-6.0), count: Int(sampleRate * 0.4))
+        let silence = [Float](repeating: 0, count: 512)
+
+        // Disabled by default: reports silence even while processing audio.
+        let dsp = Dsp(sampleRate, eq_params_default_flat())
+        _ = dsp.run(tone, block: 128)
+        for level in dsp.bandLevels() {
+            XCTAssertLessThanOrEqual(level, -100.0)
+        }
+
+        // Enable, drive active signal, then toggle off -> reports silence immediately and clears state.
+        dsp.setBandMetering(true)
+        _ = dsp.run(tone, block: 128)
+        XCTAssertGreaterThan(dsp.bandLevels()[5], -10.0)
+
+        dsp.setBandMetering(false)
+        for level in dsp.bandLevels() {
+            XCTAssertLessThanOrEqual(level, -100.0)
+        }
+
+        // Re-enabling and running silence must not resurrect old energy from prior state.
+        dsp.setBandMetering(true)
+        _ = dsp.run(silence, block: 128)
+        for level in dsp.bandLevels() {
+            XCTAssertLessThanOrEqual(level, -100.0)
+        }
+
+        // Reset also clears active analyzer state and published levels.
+        _ = dsp.run(tone, block: 128)
+        XCTAssertGreaterThan(dsp.bandLevels()[5], -10.0)
+        eq_dsp_reset(dsp.handle, 32000)
+        for level in dsp.bandLevels() {
+            XCTAssertLessThanOrEqual(level, -100.0)
+        }
+        // At 32 kHz sample rate, 16 kHz (band 9) exceeds 0.48 * sample_rate and must stay silent.
+        _ = dsp.run(noise(count: 8000, seed: 42).map { $0 * 0.5 }, block: 128)
+        XCTAssertEqual(dsp.bandLevels()[9], -120.0)
+    }
+
     func testParameterUpdatesFromAnotherThreadWhileProcessing() {
         let dsp = Dsp(48000, eq_params_default_flat())
         let finished = DispatchGroup()
@@ -763,6 +852,11 @@ final class DspKernelTests: XCTestCase {
         XCTAssertEqual(eq_dsp_compute_cascade_peak_db(nil, EQ_DEFAULT_BANDWIDTH_OCT, 48000), 0)
         eq_dsp_compute_magnitude_curve(nil, 48000, nil, nil, 0)
         eq_dsp_get_peaks_and_reset(nil, nil, nil, nil)
+        eq_dsp_set_band_metering(nil, true)
+        eq_dsp_get_band_levels(nil, nil)
+        var nullBandLevels = [Float](repeating: 0, count: bandCount)
+        nullBandLevels.withUnsafeMutableBufferPointer { eq_dsp_get_band_levels(nil, $0.baseAddress) }
+        XCTAssertEqual(nullBandLevels, uniform(-120))
 
         let dsp = Dsp(48000, eq_params_default_flat())
         eq_dsp_process_interleaved(dsp.handle, nil, nil, 64)
@@ -780,6 +874,7 @@ final class DspKernelTests: XCTestCase {
         eq_engine_stop(nil)
         eq_engine_set_params(nil, nil)
         eq_engine_set_buffer_frames(nil, 64)
+        eq_engine_set_band_metering(nil, true)
         eq_engine_set_device_change_callback(nil, nil, nil)
         eq_engine_set_status_change_callback(nil, nil, nil)
         XCTAssertFalse(eq_engine_get_default_output_device(nil))
@@ -789,6 +884,10 @@ final class DspKernelTests: XCTestCase {
         XCTAssertEqual(nullMetrics.status, EQ_STATUS_STOPPED)
         XCTAssertEqual(nullMetrics.input_peak_dbfs, -120)
         XCTAssertEqual(nullMetrics.output_peak_dbfs, -120)
+        let nullBands: [Float] = withUnsafeBytes(of: nullMetrics.band_levels_dbfs) {
+            Array($0.bindMemory(to: Float.self))
+        }
+        XCTAssertEqual(nullBands, uniform(-120))
 
         // Device enumeration works consistently without starting capture.
         let count = eq_engine_list_output_devices(nil, 0)

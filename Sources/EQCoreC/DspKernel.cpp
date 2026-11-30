@@ -27,6 +27,9 @@ constexpr int kPeakRefineSteps = 48;
 
 constexpr double kRampSeconds = 0.020;
 constexpr double kFadeSeconds = 0.010;
+constexpr double kAnalyzerBandwidthOct = 1.0;
+constexpr double kAnalyzerAttackSeconds = 0.005;
+constexpr double kAnalyzerReleaseSeconds = 0.180;
 
 constexpr double kPunchAllowanceDb = 3.0;
 constexpr double kPunchKnee = 0.7943282347242815;     // -2.0 dBFS
@@ -266,7 +269,36 @@ float toDbfs(float peak) noexcept {
     return peak > 0.0f ? std::max(DspKernel::kMeterFloorDbfs, 20.0f * std::log10(peak)) : DspKernel::kMeterFloorDbfs;
 }
 
+float bandLevelToDbfs(float level) noexcept {
+    if (!std::isfinite(level) || level <= 0.0f) return DspKernel::kMeterFloorDbfs;
+    return std::clamp(20.0f * std::log10(level), DspKernel::kMeterFloorDbfs, DspKernel::kBandMeterCeilingDbfs);
+}
+
 } // namespace
+
+DspKernel::AnalyzerConfig DspKernel::designAnalyzer(double sample_rate) noexcept {
+    AnalyzerConfig config{};
+    const double octave_ratio = std::exp2(kAnalyzerBandwidthOct);
+    const double q = std::sqrt(octave_ratio) / (octave_ratio - 1.0);
+    const double k = 1.0 / q;
+
+    for (int i = 0; i < EQ_NUM_BANDS; ++i) {
+        const double center_hz = EQ_BAND_FREQUENCIES[i];
+        if (center_hz >= kUsableBandwidthFraction * sample_rate) {
+            config.bands[i] = {0.0, 0.0, 0.0, 0.0, false};
+            continue;
+        }
+        const double g = std::tan(kPi * center_hz / sample_rate);
+        const double a1 = 1.0 / (1.0 + g * (g + k));
+        const double a2 = g * a1;
+        const double a3 = g * a2;
+        config.bands[i] = {a1, a2, a3, k, true};
+    }
+
+    config.attack_coeff = -std::expm1(-1.0 / (kAnalyzerAttackSeconds * sample_rate));
+    config.release_coeff = -std::expm1(-1.0 / (kAnalyzerReleaseSeconds * sample_rate));
+    return config;
+}
 
 DspKernel::DspKernel(double sample_rate)
     : params_(eq_params_default_flat()), sample_rate_(usableSampleRate(sample_rate)) {
@@ -280,6 +312,10 @@ void DspKernel::reset(double sample_rate) {
     input_peak_.store(0.0f, std::memory_order_relaxed);
     output_peak_.store(0.0f, std::memory_order_relaxed);
     ceiling_engaged_.store(false, std::memory_order_relaxed);
+    analyzer_reset_epoch_.fetch_add(1, std::memory_order_release);
+    for (auto& level : band_levels_) {
+        level.store(0.0f, std::memory_order_relaxed);
+    }
     publishTargets();
 }
 
@@ -289,9 +325,19 @@ void DspKernel::setParams(const EqParams& params) {
     publishTargets();
 }
 
+void DspKernel::setBandMetering(bool enabled) noexcept {
+    const bool previous = band_metering_enabled_.exchange(enabled, std::memory_order_acq_rel);
+    if (previous == enabled) return;
+    analyzer_reset_epoch_.fetch_add(1, std::memory_order_release);
+    for (auto& level : band_levels_) {
+        level.store(0.0f, std::memory_order_relaxed);
+    }
+}
+
 void DspKernel::publishTargets() {
     Targets& next = slots_[writer_slot_];
     designBands(params_.gains_db, params_.bandwidth_oct, sample_rate_, next.voicing.bands);
+    next.analyzer = designAnalyzer(sample_rate_);
 
     const double preamp_db = headroomPreampDb(params_, cascadePeakDb(next.voicing.bands, sample_rate_));
     next.voicing.preamp = std::pow(10.0, preamp_db / 20.0);
@@ -330,6 +376,8 @@ void DspKernel::adoptPublishedTargets() noexcept [[clang::nonblocking]] {
         punch_mix_ = target_.punch;
         ceiling_mix_ = target_.ceiling;
         clearFilterState();
+        clearAnalyzerState();
+        seen_analyzer_epoch_ = analyzer_reset_epoch_.load(std::memory_order_acquire);
         solveBands();
     } else {
         startRamp();
@@ -391,6 +439,87 @@ void DspKernel::clearFilterState() noexcept [[clang::nonblocking]] {
             ic1_[i][channel] = 0.0;
             ic2_[i][channel] = 0.0;
         }
+    }
+}
+
+void DspKernel::clearAnalyzerState() noexcept [[clang::nonblocking]] {
+    for (int i = 0; i < EQ_NUM_BANDS; ++i) {
+        analyzer_ic1_[i][0] = 0.0;
+        analyzer_ic1_[i][1] = 0.0;
+        analyzer_ic2_[i][0] = 0.0;
+        analyzer_ic2_[i][1] = 0.0;
+        analyzer_env_[i] = 0.0;
+    }
+}
+
+void DspKernel::analyzeBlock(
+    const float* out_l,
+    const float* out_r,
+    size_t stride,
+    uint32_t frames
+) noexcept [[clang::nonblocking]] {
+    const double attack = target_.analyzer.attack_coeff;
+    const double release = target_.analyzer.release_coeff;
+
+    for (int b = 0; b < EQ_NUM_BANDS; ++b) {
+        const AnalyzerBand& band = target_.analyzer.bands[b];
+        if (!band.active) {
+            analyzer_env_[b] = 0.0;
+            band_levels_[b].store(0.0f, std::memory_order_relaxed);
+            continue;
+        }
+
+        const double a1 = band.a1;
+        const double a2 = band.a2;
+        const double a3 = band.a3;
+        const double k = band.k;
+
+        double ic1_l = analyzer_ic1_[b][0];
+        double ic2_l = analyzer_ic2_[b][0];
+        double ic1_r = analyzer_ic1_[b][1];
+        double ic2_r = analyzer_ic2_[b][1];
+        double env = analyzer_env_[b];
+
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+            const size_t idx = frame * stride;
+            const double xl = finiteOrSilence(out_l[idx]);
+            const double xr = finiteOrSilence(out_r[idx]);
+
+            const double v3_l = xl - ic2_l;
+            const double v1_l = a1 * ic1_l + a2 * v3_l;
+            const double v2_l = ic2_l + a2 * ic1_l + a3 * v3_l;
+            ic1_l = 2.0 * v1_l - ic1_l;
+            ic2_l = 2.0 * v2_l - ic2_l;
+
+            const double v3_r = xr - ic2_r;
+            const double v1_r = a1 * ic1_r + a2 * v3_r;
+            const double v2_r = ic2_r + a2 * ic1_r + a3 * v3_r;
+            ic1_r = 2.0 * v1_r - ic1_r;
+            ic2_r = 2.0 * v2_r - ic2_r;
+
+            const double bp_l = __builtin_fabs(k * v1_l);
+            const double bp_r = __builtin_fabs(k * v1_r);
+            const double peak = bp_l > bp_r ? bp_l : bp_r;
+            const double coeff = peak > env ? attack : release;
+            env += coeff * (peak - env);
+        }
+
+        if (!__builtin_isfinite(ic1_l) || !__builtin_isfinite(ic2_l) ||
+            !__builtin_isfinite(ic1_r) || !__builtin_isfinite(ic2_r) ||
+            !__builtin_isfinite(env)) {
+            ic1_l = 0.0;
+            ic2_l = 0.0;
+            ic1_r = 0.0;
+            ic2_r = 0.0;
+            env = 0.0;
+        }
+
+        analyzer_ic1_[b][0] = ic1_l;
+        analyzer_ic2_[b][0] = ic2_l;
+        analyzer_ic1_[b][1] = ic1_r;
+        analyzer_ic2_[b][1] = ic2_r;
+        analyzer_env_[b] = env;
+        band_levels_[b].store(static_cast<float>(env), std::memory_order_relaxed);
     }
 }
 
@@ -468,6 +597,15 @@ void DspKernel::render(
     raisePeak(input_peak_, input_peak);
     raisePeak(output_peak_, output_peak);
     if (ceiling_engaged) ceiling_engaged_.store(true, std::memory_order_relaxed);
+
+    const uint64_t analyzer_epoch = analyzer_reset_epoch_.load(std::memory_order_acquire);
+    if (analyzer_epoch != seen_analyzer_epoch_) {
+        clearAnalyzerState();
+        seen_analyzer_epoch_ = analyzer_epoch;
+    }
+    if (band_metering_enabled_.load(std::memory_order_relaxed)) {
+        analyzeBlock(out_l, out_r, stride, frames);
+    }
 }
 
 void DspKernel::processInterleaved(const float* in_lr, float* out_lr, uint32_t frames) noexcept [[clang::nonblocking]] {
@@ -497,6 +635,17 @@ void DspKernel::getPeaksAndReset(float* out_in_peak_dbfs, float* out_out_peak_db
     if (out_in_peak_dbfs) *out_in_peak_dbfs = toDbfs(input_peak);
     if (out_out_peak_dbfs) *out_out_peak_dbfs = toDbfs(output_peak);
     if (out_clipped) *out_clipped = clipped;
+}
+
+void DspKernel::getBandLevels(float out_levels_dbfs[EQ_NUM_BANDS]) const noexcept {
+    if (!out_levels_dbfs) return;
+    if (!band_metering_enabled_.load(std::memory_order_acquire)) {
+        std::fill_n(out_levels_dbfs, EQ_NUM_BANDS, kMeterFloorDbfs);
+        return;
+    }
+    for (int i = 0; i < EQ_NUM_BANDS; ++i) {
+        out_levels_dbfs[i] = bandLevelToDbfs(band_levels_[i].load(std::memory_order_relaxed));
+    }
 }
 
 float DspKernel::computeCascadePeakDb(
@@ -598,6 +747,19 @@ void eq_dsp_get_peaks_and_reset(
     bool* out_clipped
 ) {
     if (dsp) dsp->getPeaksAndReset(out_in_peak_dbfs, out_out_peak_dbfs, out_clipped);
+}
+
+void eq_dsp_set_band_metering(EqDsp* dsp, bool enabled) {
+    if (dsp) dsp->setBandMetering(enabled);
+}
+
+void eq_dsp_get_band_levels(const EqDsp* dsp, float out_levels_dbfs[EQ_NUM_BANDS]) {
+    if (!out_levels_dbfs) return;
+    if (dsp) {
+        dsp->getBandLevels(out_levels_dbfs);
+    } else {
+        std::fill_n(out_levels_dbfs, EQ_NUM_BANDS, contour::DspKernel::kMeterFloorDbfs);
+    }
 }
 
 } // extern "C"

@@ -65,6 +65,7 @@ typedef struct EqMetrics {
     float effective_preamp_db;
     float input_peak_dbfs;
     float output_peak_dbfs;
+    float band_levels_dbfs[EQ_NUM_BANDS];
     uint64_t recovery_count;
     uint64_t callbacks_processed;
     bool clipping_prevented;
@@ -119,6 +120,8 @@ void eq_dsp_get_peaks_and_reset(
     float* out_out_peak_dbfs,
     bool* out_clipped
 );
+void eq_dsp_set_band_metering(EqDsp* dsp, bool enabled);
+void eq_dsp_get_band_levels(const EqDsp* dsp, float out_levels_dbfs[EQ_NUM_BANDS]);
 
 // Core Audio Process Tap engine API
 EqEngine* eq_engine_create(void);
@@ -127,6 +130,7 @@ bool eq_engine_start(EqEngine* engine, uint32_t target_buffer_frames);
 void eq_engine_stop(EqEngine* engine);
 void eq_engine_set_params(EqEngine* engine, const EqParams* params);
 void eq_engine_set_buffer_frames(EqEngine* engine, uint32_t target_buffer_frames);
+void eq_engine_set_band_metering(EqEngine* engine, bool enabled);
 void eq_engine_get_metrics(const EqEngine* engine, EqMetrics* out_metrics);
 void eq_engine_set_device_change_callback(EqEngine* engine, EqDeviceChangeCallback cb, void* ctx);
 void eq_engine_set_status_change_callback(EqEngine* engine, EqStatusChangeCallback cb, void* ctx);

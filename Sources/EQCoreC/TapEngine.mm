@@ -50,7 +50,7 @@ constexpr int64_t kWatchdogPeriodMs = 2000;
 constexpr int kStallTicks = 2;
 constexpr int kMaxBackoffTicks = 32;
 constexpr int kSilentTapTicks = 3;
-constexpr auto kPeakCacheWindow = std::chrono::milliseconds(50);
+constexpr auto kPeakCacheWindow = std::chrono::milliseconds(25);
 NSString* const kAggregateUIDPrefix = @"com.nodelike.contour.agg.";
 
 // ---------------------------------------------------------------------------
@@ -458,6 +458,9 @@ struct EqEngine {
         io.dsp = &dsp;
         dsp.setParams(params);
         snapshot.status = EQ_STATUS_STOPPED;
+        snapshot.input_peak_dbfs = DspKernel::kMeterFloorDbfs;
+        snapshot.output_peak_dbfs = DspKernel::kMeterFloorDbfs;
+        std::fill_n(snapshot.band_levels_dbfs, EQ_NUM_BANDS, DspKernel::kMeterFloorDbfs);
     }
 
     void onControl(dispatch_block_t block) {
@@ -1046,11 +1049,17 @@ void eq_engine_set_buffer_frames(EqEngine* engine, uint32_t target_buffer_frames
     });
 }
 
+void eq_engine_set_band_metering(EqEngine* engine, bool enabled) {
+    if (!engine) return;
+    engine->dsp.setBandMetering(enabled);
+}
+
 void eq_engine_get_metrics(const EqEngine* engine, EqMetrics* out_metrics) {
     if (!out_metrics) return;
     std::memset(out_metrics, 0, sizeof(*out_metrics));
     out_metrics->input_peak_dbfs = DspKernel::kMeterFloorDbfs;
     out_metrics->output_peak_dbfs = DspKernel::kMeterFloorDbfs;
+    std::fill_n(out_metrics->band_levels_dbfs, EQ_NUM_BANDS, DspKernel::kMeterFloorDbfs);
     if (!engine) return;
     {
         std::lock_guard<std::mutex> lock(engine->metrics_mutex);
@@ -1069,6 +1078,11 @@ void eq_engine_get_metrics(const EqEngine* engine, EqMetrics* out_metrics) {
     out_metrics->input_peak_dbfs = running ? engine->input_peak : DspKernel::kMeterFloorDbfs;
     out_metrics->output_peak_dbfs = running ? engine->output_peak : DspKernel::kMeterFloorDbfs;
     out_metrics->clipping_prevented = running && engine->clipped;
+    if (running) {
+        engine->dsp.getBandLevels(out_metrics->band_levels_dbfs);
+    } else {
+        std::fill_n(out_metrics->band_levels_dbfs, EQ_NUM_BANDS, DspKernel::kMeterFloorDbfs);
+    }
 }
 
 void eq_engine_set_device_change_callback(EqEngine* engine, EqDeviceChangeCallback cb, void* ctx) {

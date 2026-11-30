@@ -3,10 +3,10 @@ import EQCoreC
 import Foundation
 import os
 
-// MARK: - Telemetry model (isolated 20 Hz updates)
+// MARK: - Telemetry model (isolated 30 Hz updates)
 
-/// Fast-changing engine readings, isolated from `AudioController` so 20 Hz meter ticks
-/// only redraw the telemetry and preamp views.
+/// Fast-changing engine readings, isolated from `AudioController` so 30 Hz meter ticks
+/// only redraw the telemetry, preamp, and per-band level meter views.
 @MainActor
 public final class TelemetryModel: ObservableObject {
     @Published public private(set) var value = EngineTelemetry()
@@ -18,6 +18,14 @@ public final class TelemetryModel: ObservableObject {
     private var clipHoldUntil: TimeInterval = 0
 
     public init() {}
+
+    func clearBandLevels() {
+        let silent = [Float](repeating: EngineTelemetry.silenceDb, count: EQBands.count)
+        guard value.bandLevelsDbfs != silent else { return }
+        var next = value
+        next.bandLevelsDbfs = silent
+        value = next
+    }
 
     func update(with metrics: EqMetrics, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         let elapsed = Float(max(now - (lastUpdate ?? now), 0))
@@ -37,6 +45,13 @@ public final class TelemetryModel: ObservableObject {
             }
             next.inputPeakDb = meterLevel(metrics.input_peak_dbfs, previous: value.inputPeakDb, elapsed: elapsed)
             next.outputPeakDb = meterLevel(metrics.output_peak_dbfs, previous: value.outputPeakDb, elapsed: elapsed)
+            let rawBands = floats(fromCArray: metrics.band_levels_dbfs)
+            next.bandLevelsDbfs = (0..<EQBands.count).map { index in
+                guard index < rawBands.count, rawBands[index].isFinite else {
+                    return EngineTelemetry.silenceDb
+                }
+                return max(rawBands[index], EngineTelemetry.silenceDb)
+            }
             next.clippingPrevented = now < clipHoldUntil
         } else {
             clipHoldUntil = 0
@@ -149,7 +164,7 @@ public final class AudioController: ObservableObject {
         static let bypass = "eqBypassed"
     }
 
-    private static let visiblePollInterval: TimeInterval = 1.0 / 20.0
+    private static let visiblePollInterval: TimeInterval = 1.0 / 30.0
     private static let hiddenPollInterval: TimeInterval = 1.0
 
     public let profileStore: ProfileStore
@@ -250,6 +265,7 @@ public final class AudioController: ObservableObject {
         callbackContext = retained
         eq_engine_set_device_change_callback(created, engineDeviceDidChange, retained.toOpaque())
         eq_engine_set_status_change_callback(created, engineStatusDidChange, retained.toOpaque())
+        eq_engine_set_band_metering(created, isPopoverVisible)
 
         // Push initial parameters before starting IO so the first buffer is already equalised.
         refreshOutputDevice()
@@ -298,6 +314,10 @@ public final class AudioController: ObservableObject {
         guard visible != isPopoverVisible else { return }
         isPopoverVisible = visible
 
+        if let engine {
+            eq_engine_set_band_metering(engine, visible)
+        }
+
         if visible {
             refreshOutputDevice()
             // Retries a failed engine, picking up Audio Capture permission granted in System Settings.
@@ -306,6 +326,7 @@ public final class AudioController: ObservableObject {
             }
             pollMetrics()
         } else {
+            telemetry.clearBandLevels()
             profileStore.flush()
         }
 

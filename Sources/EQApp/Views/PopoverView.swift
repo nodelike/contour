@@ -20,7 +20,7 @@ struct PopoverView: View {
                     VirtualDeviceTipView(dismiss: controller.dismissVirtualDeviceTip)
                 }
 
-                EqualizerCardView(controller: controller)
+                EqualizerCardView(controller: controller, telemetry: controller.telemetry)
                 FooterView(controller: controller, telemetry: controller.telemetry)
             }
             .padding(Theme.padding)
@@ -257,6 +257,7 @@ private struct EqualizerCardView: View {
     private static let scaleWidth: Double = 26
 
     @ObservedObject var controller: AudioController
+    let telemetry: TelemetryModel
 
     var body: some View {
         VStack(spacing: 6) {
@@ -276,9 +277,11 @@ private struct EqualizerCardView: View {
                     .frame(width: Self.scaleWidth)
                 ForEach(controller.activeProfile.bands) { band in
                     EQSliderView(
+                        bandIndex: band.id,
                         label: band.label,
                         gainDb: band.gainDb,
-                        isActive: controller.isEnabled
+                        isActive: controller.isEnabled,
+                        telemetry: telemetry
                     ) { gain in
                         controller.setGain(gain, band: band.id)
                     }

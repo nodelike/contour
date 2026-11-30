@@ -236,6 +236,7 @@ public struct EngineTelemetry: Equatable, Sendable {
     public var effectivePreampDb: Float = 0
     public var inputPeakDb: Float = silenceDb
     public var outputPeakDb: Float = silenceDb
+    public var bandLevelsDbfs: [Float] = [Float](repeating: silenceDb, count: EQBands.count)
     /// Held briefly after the safety ceiling catches a transient so it can be seen.
     public var clippingPrevented = false
 
